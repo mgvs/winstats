@@ -877,7 +877,10 @@ fn worker(shared: Arc<(Mutex<Shared>, Condvar)>) {
         let started = Instant::now();
         let active_before = s.active;
         while !s.stop && started.elapsed() < wait {
-            let left = wait - started.elapsed();
+            let left = wait.saturating_sub(started.elapsed());
+            if left.is_zero() {
+                break;
+            }
             s = cv.wait_timeout(s, left).unwrap().0;
             if s.active && !active_before {
                 // the popup just opened: sample now
