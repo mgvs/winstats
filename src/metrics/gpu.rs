@@ -198,6 +198,14 @@ pub struct Gpu {
     primary: Option<usize>,
     /// sensor thread, started on the first GPU popup
     worker: Option<SensorWorker>,
+    /// AMD driver and (LUID, PCI bus) of each AMD adapter, for the engine activity the GPU
+    /// Engine counters miss; opened on the first load sample, None inside: no AMD card or no ADL
+    amd: Option<Option<(super::amd::Amd, Vec<(u64, u32)>)>>,
+    /// (LUID, load 0..1) the drivers reported on the last sample
+    pub hw_loads: Vec<(u64, f32)>,
+    /// dedicated memory in use per LUID, every tick (the popup's `dedicated_used` is read only
+    /// while it is open): whether a GPU is awake enough to ask its driver
+    resident: std::collections::HashMap<u64, u64>,
     pub name: String,
     pub vram_total: u64,
     pub vram_used: u64,
@@ -207,7 +215,7 @@ pub struct Gpu {
 
 impl Gpu {
    pub fn new(disabled: &[String]) -> Self {
-        let mut g = Self { handles: Vec::new(), alias: Vec::new(), primary: None, worker: None, name: String::new(), vram_total: 0, vram_used: 0, vram_budget: 0, adapters: Vec::new() };
+        let mut g = Self { handles: Vec::new(), alias: Vec::new(), primary: None, worker: None, amd: None, hw_loads: Vec::new(), resident: Default::default(), name: String::new(), vram_total: 0, vram_used: 0, vram_budget: 0, adapters: Vec::new() };
         unsafe {
             let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else { return g };
             let mut i = 0;
@@ -313,6 +321,19 @@ impl Gpu {
     /// Take the per-adapter loads of the GPU Engine counters (by LUID); returns the load shown:
     /// the busiest enabled adapter, or the busiest of all when no LUID matched an adapter.
     pub fn set_loads(&mut self, loads: &std::collections::HashMap<u64, f32>) -> Option<f32> {
+        // compute that bypasses the Windows scheduler (ROCm/HIP) shows only in the driver
+        let mut merged;
+        let mut loads = loads;
+        let hw = self.vendor_loads();
+        self.hw_loads = hw.clone();
+        if !hw.is_empty() {
+            merged = loads.clone();
+            for (luid, v) in hw {
+                let e = merged.entry(luid).or_insert(0.0);
+                *e = e.max(v);
+            }
+            loads = &merged;
+        }
         if loads.is_empty() {
             return None;
         }
@@ -326,6 +347,38 @@ impl Gpu {
             }
         }
         best.or_else(|| loads.values().cloned().reduce(f32::max))
+    }
+
+    /// Dedicated memory in use per LUID from the per-tick counters.
+    pub fn set_resident(&mut self, mem: &std::collections::HashMap<u64, u64>) {
+        self.resident = mem.clone();
+    }
+
+    /// (LUID, load 0..1) of the adapters whose driver reports engine activity (AMD Overdrive 8).
+    fn vendor_loads(&mut self) -> Vec<(u64, f32)> {
+        let adapters = &self.adapters;
+        // a sleeping laptop GPU holds no memory; asking its driver every second would wake it
+        let resident = &self.resident;
+        let awake = |l: u64| {
+            let m = resident.get(&l).copied().or_else(|| adapters.iter().find(|a| a.luid == l).and_then(|a| a.dedicated_used));
+            m.is_some_and(|m| m > 64 << 20)
+        };
+        let amd_luids: Vec<u64> = adapters.iter().filter(|a| a.vendor_id == 0x1002).map(|a| a.luid).collect();
+        // the driver library is opened once an AMD GPU is awake, not before
+        if self.amd.is_none() && !amd_luids.iter().any(|&l| awake(l)) {
+            return Vec::new();
+        }
+        let amd = self.amd.get_or_insert_with(|| {
+            if amd_luids.is_empty() {
+                return None;
+            }
+            let lib = super::amd::Amd::new()?;
+            let kmt = super::gpuperf::GpuPerf::new(&amd_luids);
+            let buses: Vec<(u64, u32)> = amd_luids.iter().filter_map(|&l| Some((l, kmt.as_ref()?.bus(l)?))).collect();
+            (!buses.is_empty()).then_some((lib, buses))
+        });
+        let Some((lib, buses)) = amd.as_ref() else { return Vec::new() };
+        buses.iter().filter(|&&(l, _)| awake(l)).filter_map(|&(l, b)| Some((l, lib.activity(b)?))).collect()
     }
 
     /// Sensors of the primary adapter (popup only: two kernel queries per call).

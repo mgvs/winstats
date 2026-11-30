@@ -310,6 +310,8 @@ pub struct Metrics {
     /// the last per-process GPU load and memory by adapter: another adapter chosen in the popup
     /// gets its list at once
     gpu_procs: Option<(std::collections::HashMap<(u32, u64), f32>, std::collections::HashMap<(u32, u64), (u64, u64)>)>,
+    /// which processes run a compute runtime that bypasses the GPU Engine counters
+    hip: processes::HipCache,
 }
 
 impl Deref for Metrics {
@@ -391,6 +393,7 @@ impl Metrics {
             vram_histories: Default::default(),
             gpu_by_vram: false,
             gpu_procs: None,
+            hip: Default::default(),
         }
     }
 
@@ -550,7 +553,8 @@ impl Metrics {
                     (None, Some(p)) => Some(p.gpu_by_pid()),
                     _ => None,
                 };
-                if let Some(load) = load {
+                if let Some(mut load) = load {
+                    processes::add_hidden_gpu_load(&mut load, &sample.gpu_proc_mem, &self.gpu_dev.hw_loads, &mut self.hip);
                     // the list of the adapter the popup shows; kept for another one chosen there
                     let luid = self.gpu_dev.primary().map(|a| a.luid);
                     d.top_gpu = processes::top_gpu(&load, &sample.gpu_proc_mem, &self.procs.names, filter, d.top_n, self.gpu_by_vram, luid);
@@ -628,6 +632,7 @@ impl Metrics {
         }
         if let Some(p) = self.pdh.as_mut() {
             p.update();
+            self.gpu_dev.set_resident(&p.gpu_dedicated);
             if self.gpu_stats.is_none() {
                 d.gpu = self.gpu_dev.set_loads(&p.gpu_loads);
                 d.gpu_adapters = self.gpu_dev.adapters.clone();

@@ -10,6 +10,8 @@ pub struct Pdh {
     disk_read: isize,
     disk_write: isize,
     gpu: Option<isize>,
+    /// "GPU Adapter Memory(*)\Dedicated Usage": a handful of instances, cheap every tick
+    gpu_mem: Option<isize>,
     /// per-instance "PhysicalDisk(*)" counters for the popup
     disk_read_all: Option<isize>,
     disk_write_all: Option<isize>,
@@ -21,6 +23,9 @@ pub struct Pdh {
     /// Per adapter LUID: the busiest engine type in 0..1; empty when the GPU counters are
     /// unavailable (VMs, old drivers).
     pub gpu_loads: HashMap<u64, f32>,
+    /// Per adapter LUID: dedicated memory in use, bytes. A sleeping laptop GPU holds none, and
+    /// reading the counter does not wake it.
+    pub gpu_dedicated: HashMap<u64, u64>,
 }
 
 impl Pdh {
@@ -45,8 +50,9 @@ impl Pdh {
             if gpu.is_none() {
                 crate::log!("GPU Engine counters unavailable; gpu widget will show --");
             }
+            let gpu_mem = add(r"\GPU Adapter Memory(*)\Dedicated Usage");
             let _ = PdhCollectQueryData(query);
-            Some(Self { query, disk_read, disk_write, gpu, disk_read_all, disk_write_all, cpu_perf, cpu_base, disk_read_bps: 0.0, disk_write_bps: 0.0, gpu_loads: HashMap::new() })
+            Some(Self { query, disk_read, disk_write, gpu, gpu_mem, disk_read_all, disk_write_all, cpu_perf, cpu_base, disk_read_bps: 0.0, disk_write_bps: 0.0, gpu_loads: HashMap::new(), gpu_dedicated: HashMap::new() })
         }
     }
 
@@ -197,6 +203,13 @@ impl Pdh {
             if let Some(v) = Self::gpu_values(g) {
                 self.gpu_loads = v;
             }
+        }
+        if let Some(c) = self.gpu_mem {
+            let mut m: HashMap<u64, u64> = HashMap::new();
+            for (name, v) in Self::array(c) {
+                *m.entry(luid_of(&name)).or_default() += v.max(0.0) as u64;
+            }
+            self.gpu_dedicated = m;
         }
     }
 }

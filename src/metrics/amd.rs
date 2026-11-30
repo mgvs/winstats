@@ -143,6 +143,38 @@ impl OdnLevels {
     }
 }
 
+/// ADLPMLogDataOutput: (supported, value) per ADLSensorType, the sensor log of the
+/// Overdrive 8 cards (RDNA), which answer the older Overdrive calls with errors
+#[repr(C)]
+struct PmLog {
+    size: i32,
+    sensors: [[i32; 2]; 256],
+}
+
+impl PmLog {
+    fn new() -> Box<Self> {
+        Box::new(Self { size: std::mem::size_of::<Self>() as i32, sensors: [[0; 2]; 256] })
+    }
+
+    fn get(&self, sensor: usize) -> Option<i32> {
+        self.sensors.get(sensor).filter(|s| s[0] != 0).map(|s| s[1])
+    }
+}
+
+type FnPmLog = unsafe extern "C" fn(Context, i32, *mut PmLog) -> i32;
+
+/// ADLSensorType indices
+const PM_GFXCLK: usize = 1;
+const PM_TEMP_EDGE: usize = 8;
+const PM_FAN_RPM: usize = 14;
+const PM_FAN_PCT: usize = 15;
+const PM_ACTIVITY_GFX: usize = 19;
+const PM_TEMP_HOTSPOT: usize = 27;
+const PM_BUS_LANES: usize = 41;
+/// W: the chip alone (older cards) and the whole board (RDNA 3 and newer)
+const PM_ASIC_POWER: usize = 23;
+const PM_BOARD_POWER: usize = 73;
+
 /// ADL hands out memory through this callback; the few small blocks are never freed.
 unsafe extern "system" fn adl_malloc(size: i32) -> *mut core::ffi::c_void {
     use windows::Win32::System::Memory::{GetProcessHeap, HEAP_ZERO_MEMORY, HeapAlloc};
@@ -163,9 +195,14 @@ pub struct Amd {
     fan_n: Option<FnFanN>,
     core_levels_n: Option<FnLevelsN>,
     mem_levels_n: Option<FnLevelsN>,
+    pmlog: Option<FnPmLog>,
     /// (PCI bus, ADL adapter index, Overdrive version)
     gpus: Vec<(i32, i32, i32)>,
 }
+
+// The context is made with ADL_THREADING_LOCKED (the 1 passed to ADL2_Main_Control_Create):
+// ADL serialises the calls itself, so the handle may move to another thread.
+unsafe impl Send for Amd {}
 
 unsafe fn sym<T: Copy>(lib: HMODULE, name: &[u8]) -> Option<T> {
     let f = windows::Win32::System::LibraryLoader::GetProcAddress(lib, PCSTR(name.as_ptr()))?;
@@ -236,9 +273,26 @@ impl Amd {
                 fan_n: sym(lib, b"ADL2_OverdriveN_FanControl_Get\0"),
                 core_levels_n: sym(lib, b"ADL2_OverdriveN_SystemClocks_Get\0"),
                 mem_levels_n: sym(lib, b"ADL2_OverdriveN_MemoryClocks_Get\0"),
+                pmlog: sym(lib, b"ADL2_New_QueryPMLogData_Get\0"),
                 gpus,
             })
         }
+    }
+
+    /// Graphics engine activity of the GPU on PCI `bus`, 0..1, from the Overdrive 8 sensor log.
+    /// Work submitted straight to the hardware queues (ROCm/HIP compute) never passes the
+    /// Windows scheduler, so the GPU Engine counters read 0 % while the card runs flat out.
+    pub fn activity(&self, bus: u32) -> Option<f32> {
+        let f = self.pmlog?;
+        let &(_, idx, version) = self.gpus.iter().find(|g| g.0 == bus as i32)?;
+        if version < 8 {
+            return None;
+        }
+        let mut d = PmLog::new();
+        if unsafe { f(self.ctx, idx, &mut *d) } != 0 {
+            return None;
+        }
+        d.get(PM_ACTIVITY_GFX).filter(|v| (0..=100).contains(v)).map(|v| v as f32 / 100.0)
     }
 
     /// Raw answers of every call for the first GPU (`winstats --diag`).
@@ -287,6 +341,18 @@ impl Amd {
             if let Some(f) = self.fan_n {
                 let mut s = OdnFan::default();
                 out += &format!("odn fan: rc {} mode {} speed {}\n", f(ctx, idx, &mut s), s.speed_mode, s.speed);
+            }
+            if let Some(f) = self.pmlog {
+                let mut d = PmLog::new();
+                let t = std::time::Instant::now();
+                let rc = f(ctx, idx, &mut *d);
+                out += &format!("pmlog: rc {rc} in {:.2} ms", t.elapsed().as_secs_f64() * 1000.0);
+                for (i, s) in d.sensors.iter().enumerate() {
+                    if s[0] != 0 {
+                        out += &format!(" {i}={}", s[1]);
+                    }
+                }
+                out += "\n";
             }
             for (name, f) in [("core", self.core_levels_n), ("memory", self.mem_levels_n)] {
                 if let Some(f) = f {
@@ -372,6 +438,31 @@ impl Amd {
                             FAN_RPM if s.speed > 0 && s.speed < 20_000 => p.fan_rpm = Some(s.speed as u32),
                             _ => {}
                         }
+                    }
+                }
+            }
+            // Overdrive 8 (RDNA): the sensor log, where the older calls fail
+            if let (true, Some(f)) = (version >= 8, self.pmlog) {
+                let mut d = PmLog::new();
+                if f(ctx, idx, &mut *d) == 0 {
+                    let deg = |s: usize| d.get(s).filter(|v| (1..150).contains(v)).map(|v| v as f32);
+                    p.temp = p.temp.or_else(|| deg(PM_TEMP_EDGE));
+                    p.hotspot = deg(PM_TEMP_HOTSPOT).filter(|h| Some(*h) != p.temp).or(p.hotspot);
+                    if p.core_mhz.is_none() {
+                        p.core_mhz = d.get(PM_GFXCLK).filter(|v| (1..5000).contains(v)).map(|v| v as u32);
+                    }
+                    if let Some(v) = d.get(PM_FAN_RPM).filter(|v| (1..20_000).contains(v)) {
+                        p.fan_rpm = Some(v as u32);
+                    }
+                    if let Some(v) = d.get(PM_FAN_PCT).filter(|v| (0..=100).contains(v)) {
+                        p.fan_pct = Some(v as u32);
+                    }
+                    if p.power_w.is_none() {
+                        let w = |s: usize| d.get(s).filter(|v| (1..1500).contains(v)).map(|v| v as f32);
+                        p.power_w = w(PM_BOARD_POWER).or_else(|| w(PM_ASIC_POWER));
+                    }
+                    if p.pcie_width.is_none() {
+                        p.pcie_width = d.get(PM_BUS_LANES).filter(|v| (1..=32).contains(v)).map(|v| v as u32);
                     }
                 }
             }

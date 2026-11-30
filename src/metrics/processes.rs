@@ -247,6 +247,76 @@ pub fn top_gpu(load: &HashMap<(u32, u64), f32>, mem: &HashMap<(u32, u64), (u64, 
     v
 }
 
+/// Remembers which processes have a HIP runtime (ROCm on Windows) loaded: (has it, checked at).
+#[derive(Default)]
+pub struct HipCache(HashMap<u32, (bool, std::time::Instant)>);
+
+impl HipCache {
+    fn uses_hip(&mut self, pid: u32) -> bool {
+        let now = std::time::Instant::now();
+        match self.0.get(&pid) {
+            // a script imports torch some time after it starts: look again now and then
+            Some(&(has, at)) if has || now.duration_since(at).as_secs() < 30 => has,
+            _ => {
+                let has = loads_module(pid, "amdhip64");
+                self.0.insert(pid, (has, now));
+                has
+            }
+        }
+    }
+}
+
+/// Whether `pid` has a DLL whose name starts with `prefix` (lower case) loaded.
+fn loads_module(pid: u32, prefix: &str) -> bool {
+    use windows::Win32::Foundation::{CloseHandle, HMODULE};
+    use windows::Win32::System::ProcessStatus::{EnumProcessModulesEx, GetModuleBaseNameW, LIST_MODULES_ALL};
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_VM_READ};
+    unsafe {
+        let Ok(h) = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, false, pid) else { return false };
+        let mut mods = vec![HMODULE::default(); 1024];
+        let mut needed = 0u32;
+        let size = |v: &Vec<HMODULE>| (v.len() * std::mem::size_of::<HMODULE>()) as u32;
+        let mut ok = EnumProcessModulesEx(h, mods.as_mut_ptr(), size(&mods), &mut needed, LIST_MODULES_ALL).is_ok();
+        if ok && needed > size(&mods) {
+            mods.resize(needed as usize / std::mem::size_of::<HMODULE>() + 64, HMODULE::default());
+            ok = EnumProcessModulesEx(h, mods.as_mut_ptr(), size(&mods), &mut needed, LIST_MODULES_ALL).is_ok();
+        }
+        let n = (needed as usize / std::mem::size_of::<HMODULE>()).min(mods.len());
+        let mut buf = [0u16; 260];
+        let found = ok
+            && mods[..n].iter().any(|&m| {
+                let len = GetModuleBaseNameW(h, m, &mut buf) as usize;
+                String::from_utf16_lossy(&buf[..len.min(buf.len())]).to_ascii_lowercase().starts_with(prefix)
+            });
+        let _ = CloseHandle(h);
+        found
+    }
+}
+
+/// Load the GPU Engine counters cannot see, put on the processes doing it. HIP (ROCm) queues
+/// its compute straight to the hardware, past the Windows scheduler: the driver reports the
+/// engine busy (`hw`: LUID, load 0..1) while every process reads 0 %. What the counters leave
+/// unexplained goes to the processes with the HIP runtime loaded and video memory on that
+/// adapter, shared by their memory when there are several (an estimate: Windows cannot tell).
+pub fn add_hidden_gpu_load(load: &mut HashMap<(u32, u64), f32>, mem: &HashMap<(u32, u64), (u64, u64)>, hw: &[(u64, f32)], hip: &mut HipCache) {
+    let live: std::collections::HashSet<u32> = mem.keys().map(|k| k.0).collect();
+    hip.0.retain(|pid, _| live.contains(pid));
+    for &(luid, busy) in hw {
+        let seen = load.iter().filter(|(k, _)| k.1 == luid).map(|(_, &v)| v).fold(0.0, f32::max);
+        let hidden = busy - seen;
+        if hidden < 0.05 {
+            continue;
+        }
+        let cand: Vec<(u32, u64)> = mem.iter().filter(|(k, m)| k.1 == luid && m.0 > 64 << 20).map(|(k, m)| (k.0, m.0)).filter(|&(pid, _)| hip.uses_hip(pid)).collect();
+        let total: u64 = cand.iter().map(|c| c.1).sum();
+        for (pid, vram) in cand {
+            let share = hidden * vram as f32 / total.max(1) as f32;
+            let e = load.entry((pid, luid)).or_insert(0.0);
+            *e = e.max(share);
+        }
+    }
+}
+
 /// GPU list order: the busiest first, or the most video memory first; the other one breaks ties.
 pub fn sort_gpu(v: &mut [ProcInfo], by_vram: bool) {
     let load = |a: &ProcInfo, b: &ProcInfo| b.gpu.partial_cmp(&a.gpu).unwrap_or(std::cmp::Ordering::Equal);
@@ -312,5 +382,33 @@ pub fn kill(pid: u32) -> bool {
         let ok = TerminateProcess(h, 1).is_ok();
         let _ = CloseHandle(h);
         ok
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hidden_gpu_load_goes_to_hip_processes_by_memory() {
+        let gb = 1u64 << 30;
+        let luid = 7;
+        let mut hip = HipCache::default();
+        let now = std::time::Instant::now();
+        // 1 and 2 run HIP, 3 (the desktop compositor) does not
+        hip.0.insert(1, (true, now));
+        hip.0.insert(2, (true, now));
+        hip.0.insert(3, (false, now));
+        let mem: HashMap<(u32, u64), (u64, u64)> = [((1, luid), (6 * gb, 0)), ((2, luid), (2 * gb, 0)), ((3, luid), (4 * gb, 0))].into();
+        let mut load: HashMap<(u32, u64), f32> = [((3, luid), 0.2)].into();
+        add_hidden_gpu_load(&mut load, &mem, &[(luid, 1.0)], &mut hip);
+        // 80 % unexplained, shared 3:1 by video memory
+        assert!((load[&(1, luid)] - 0.6).abs() < 1e-4);
+        assert!((load[&(2, luid)] - 0.2).abs() < 1e-4);
+        assert_eq!(load[&(3, luid)], 0.2);
+        // nothing hidden: nothing added
+        let mut load: HashMap<(u32, u64), f32> = [((3, luid), 0.5)].into();
+        add_hidden_gpu_load(&mut load, &mem, &[(luid, 0.52)], &mut hip);
+        assert_eq!(load.len(), 1);
     }
 }
