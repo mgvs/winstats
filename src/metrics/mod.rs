@@ -16,6 +16,7 @@ pub mod gpustats;
 pub mod intel;
 pub mod mem;
 pub mod net;
+pub mod npu;
 pub mod nvidia;
 pub mod ping;
 pub mod pdh;
@@ -117,6 +118,16 @@ pub struct MetricsData {
     pub gpu_primary: Option<gpu::AdapterInfo>,
     /// temperature, clocks and power of the primary adapter (popup only), where reported
     pub gpu_perf: gpuperf::Perf,
+    /// load of the busiest NPU / compute accelerator, 0..1 (local only)
+    pub npu: Option<f32>,
+    pub npu_history: VecDeque<f32>,
+    /// their memory in use along `npu_history`, 0..1 (see `npu::mem_fraction`)
+    pub npu_mem_history: VecDeque<f32>,
+    pub npus: Vec<npu::Accelerator>,
+    /// load and memory per app on them (popup only)
+    pub top_npu: Vec<processes::ProcInfo>,
+    /// the machine has an NPU or a compute-only accelerator and the counters to watch it
+    pub npu_available: bool,
     /// physical disks with model/bus/size; rates filled while the popup is open
     pub disks: Vec<disks::PhysicalDisk>,
     pub mem_modules: Vec<smbios::MemModule>,
@@ -282,6 +293,8 @@ pub struct Metrics {
     pub want_per_disk: bool,
     /// the local GPU popup is open: read the GPU sensors, processes and vendor libraries
     pub gpu_details: bool,
+    /// the local NPU popup is open: list the processes on the accelerators
+    pub npu_details: bool,
     /// the local battery popup is open: read the power settings and GPU power states
     pub control_details: bool,
     /// popup-only counters; opened the first time a popup shows details
@@ -340,6 +353,11 @@ impl Metrics {
             crate::log!("GPU load from D3DKMT statistics");
         }
         let gpu_available = pdh_gpu || gpu_stats.is_some();
+        // their load is in the same counters
+        let npus = if pdh_gpu { npu::enumerate(&gpu_dev.all_luids()) } else { Vec::new() };
+        for a in &npus {
+            crate::log!("accelerator: {} ({:?}, {:04X}:{:04X})", a.name, a.kind, a.vendor_id, a.device_id);
+        }
         let battery_available = battery::read().is_some();
         let cpu_order: Vec<usize> = (0..cores).collect();
         let mem_modules = smbios::memory_modules();
@@ -364,6 +382,8 @@ impl Metrics {
             top_n: top_n.max(1),
             sys: SysDetails { cpu: sysinfo::cpu_info(), ..Default::default() },
             gpu_available,
+            npu_available: !npus.is_empty(),
+            npus,
             battery_available,
             ..Default::default()
         };
@@ -379,6 +399,7 @@ impl Metrics {
             cpu_order,
             want_per_disk: false,
             gpu_details: false,
+            npu_details: false,
             details: None,
             details_failed: false,
             disk_temp_at: None,
@@ -563,6 +584,13 @@ impl Metrics {
             }
             self.gpu_dev.set_adapter_mem(&sample.gpu_adapter_mem);
         }
+        if self.npu_details && self.procs_fresh {
+            if let Some(p) = self.pdh.as_ref() {
+                let filter = (self.procs.show_system, self.procs.show_user);
+                let npus = &d.npus;
+                d.top_npu = processes::top_gpu_in(&p.gpu_by_pid(), &sample.gpu_proc_mem, &self.procs.names, filter, d.top_n, false, |l| npus.iter().any(|a| a.luid == l));
+            }
+        }
         self.net.update_details();
         d.net_iface = self.net.iface_name.clone();
         d.net_ip = self.net.iface_ip.clone();
@@ -634,8 +662,25 @@ impl Metrics {
             p.update();
             self.gpu_dev.set_resident(&p.gpu_dedicated);
             if self.gpu_stats.is_none() {
-                d.gpu = self.gpu_dev.set_loads(&p.gpu_loads);
+                if d.npus.is_empty() {
+                    d.gpu = self.gpu_dev.set_loads(&p.gpu_loads);
+                } else {
+                    // the accelerators are a module of their own, not a GPU
+                    let mut loads = p.gpu_loads.clone();
+                    loads.retain(|l, _| !d.npus.iter().any(|a| a.luid == *l));
+                    d.gpu = self.gpu_dev.set_loads(&loads);
+                }
                 d.gpu_adapters = self.gpu_dev.adapters.clone();
+            }
+            if !d.npus.is_empty() {
+                // an accelerator nothing has run on yet has no engine instances: idle
+                let sampled = !p.gpu_loads.is_empty();
+                for a in d.npus.iter_mut() {
+                    a.load = sampled.then(|| p.gpu_loads.get(&a.luid).copied().unwrap_or(0.0));
+                    a.dedicated_used = p.gpu_dedicated.get(&a.luid).copied().or(a.dedicated_used);
+                    a.shared_used = p.gpu_shared.get(&a.luid).copied().or(a.shared_used);
+                }
+                d.npu = d.npus.iter().filter_map(|a| a.load).reduce(f32::max);
             }
         }
         if self.control_details && !self.gpu_details {
@@ -697,6 +742,12 @@ impl Metrics {
         match primary.and_then(|l| self.gpu_histories.get(&l)) {
             Some(h) => d.gpu_history = h.clone(),
             None => push(&mut d.gpu_history, d.gpu.unwrap_or(0.0)),
+        }
+        if d.npu_available {
+            push(&mut d.npu_history, d.npu.unwrap_or(0.0));
+            if let Some(f) = npu::mem_fraction(&d.npus) {
+                push(&mut d.npu_mem_history, f);
+            }
         }
 
         let path = wide(&format!("{}\\", self.disk_letter.trim_end_matches('\\')));

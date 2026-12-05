@@ -324,10 +324,22 @@ fn main() {
         if !metrics.battery_available {
             cfg.widgets.retain(|w| widgets::CATALOG.iter().all(|(k, n, _)| *k != Kind::Battery || *n != w));
         }
+        if !metrics.npu_available {
+            cfg.widgets.retain(|w| widgets::CATALOG.iter().all(|(k, n, _)| *k != Kind::Npu || *n != w));
+        }
         if cfg.widgets.len() != before {
             cfg.save();
         }
+    } else if metrics.npu_available && !cfg.npu_shown {
+        // a configuration from before the NPU module: its widget once, after the GPU's
+        if !cfg.widgets.iter().any(|w| widgets::split_name(w) == ("", "npu") || widgets::split_name(w) == ("", "npu_line")) {
+            match cfg.widgets.iter().rposition(|w| matches!(widgets::split_name(w), ("", "gpu" | "gpu_line"))) {
+                Some(p) => cfg.widgets.insert(p + 1, "npu".into()),
+                None => widgets::toggle_widget(&mut cfg.widgets, "npu"),
+            }
+        }
     }
+    cfg.npu_shown |= metrics.npu_available;
     cfg.launches = cfg.launches.saturating_add(1);
     cfg.save();
     let widgets = widgets::build(&cfg.widgets);
@@ -694,6 +706,7 @@ impl App {
         let share_details = self.share.as_ref().map_or(false, |s| s.details_wanted());
         // a master looking at this machine gets the GPU sensors and per-process use too
         self.metrics.gpu_details = (self.popup.visible && self.popup.source.is_none() && self.popup.kind == Some(Kind::Gpu)) || share_details;
+        self.metrics.npu_details = self.popup.visible && self.popup.source.is_none() && self.popup.kind == Some(Kind::Npu);
         self.metrics.control_details = self.popup.visible && self.popup.source.is_none() && self.popup.kind == Some(Kind::Battery);
         // the power worker samples fast only while the local battery or CPU popup is open
         let power_open = self.popup.visible && self.popup.source.is_none() && matches!(self.popup.kind, Some(Kind::Battery) | Some(Kind::Cpu));
@@ -703,7 +716,7 @@ impl App {
         let started = std::time::Instant::now();
         // per-process sampling only for the popups that list processes (it is the heaviest part
         // of a tick, and it runs on the thread that also animates the battery flow)
-        let lists = matches!(self.popup.kind, Some(Kind::Cpu) | Some(Kind::Mem) | Some(Kind::Gpu) | Some(Kind::Disk));
+        let lists = matches!(self.popup.kind, Some(Kind::Cpu) | Some(Kind::Mem) | Some(Kind::Gpu) | Some(Kind::Npu) | Some(Kind::Disk));
         self.metrics.update((self.popup.visible && self.popup.source.is_none() && lists) || share_details);
         // latency probe only while the local network popup is open
         let net_open = self.popup.visible && self.popup.source.is_none() && self.popup.kind == Some(Kind::Net);
@@ -1100,6 +1113,7 @@ impl App {
             match source {
                 None => {
                     self.metrics.gpu_details = kind == Kind::Gpu;
+                    self.metrics.npu_details = kind == Kind::Npu;
                     self.metrics.control_details = kind == Kind::Battery;
                     if kind == Kind::Battery {
                         self.metrics.read_controls();
@@ -1813,7 +1827,7 @@ const RM_EDIT_TOKEN: usize = 8;
 /// + index in `BatteryView::ALL`: the machine's battery widget layout
 const RM_BATTERY_VIEW: usize = 160;
 /// + CATALOG index: stretch that chart of the machine (vertical taskbar)
-const RM_STRETCH: usize = 140;
+const RM_STRETCH: usize = 170;
 const TOP_COUNTS: &[u32] = &[5, 8, 10, 15, 20];
 const CHART_WIDTHS: &[(u32, &str)] = &[(34, "menu.small"), (48, "menu.medium"), (64, "menu.large"), (96, "menu.extra_large")];
 const FONT_SIZES: &[(f32, &str)] = &[(0.85, "menu.small"), (1.0, "menu.normal"), (1.15, "menu.large"), (1.3, "menu.extra_large")];
@@ -1824,6 +1838,7 @@ fn module_key(k: Kind) -> &'static str {
     match k {
         Kind::Cpu => "cpu",
         Kind::Gpu => "gpu",
+        Kind::Npu => "npu",
         Kind::Mem => "mem",
         Kind::Disk => "disk",
         Kind::Net => "net",
@@ -1884,6 +1899,8 @@ unsafe fn remote_menu(cfg: &Config, entries: &[RemoteEntry], dpi: u32, vertical:
                     for (mi, kind) in widgets::MODULES.iter().enumerate() {
                         let feed = match kind {
                             Kind::Gpu => e.has.iter().any(|h| h == "gpu"),
+                            // agents report no accelerators
+                            Kind::Npu => false,
                             Kind::Battery => e.has.iter().any(|h| h == "battery"),
                             _ => true,
                         };
@@ -1996,13 +2013,17 @@ unsafe fn menu_submenu_ex(menu: HMENU, sub: HMENU, text: &str, enabled: bool) {
 
 /// Settings menu: one submenu per module with a checkable entry per widget type.
 unsafe fn build_menu(st: &MenuState) -> Option<HMENU> {
-    let MenuState { cfg, hybrid, splittable, gpu_ok, battery_ok, update, remotes, dpi, vertical, light, .. } = st;
-    let (hybrid, splittable, gpu_ok, battery_ok, dpi, vertical, light) = (*hybrid, *splittable, *gpu_ok, *battery_ok, *dpi, *vertical, *light);
+    let MenuState { cfg, hybrid, splittable, gpu_ok, npu_ok, battery_ok, update, remotes, dpi, vertical, light, .. } = st;
+    let (hybrid, splittable, gpu_ok, npu_ok, battery_ok, dpi, vertical, light) = (*hybrid, *splittable, *gpu_ok, *npu_ok, *battery_ok, *dpi, *vertical, *light);
     let update = update.as_deref();
     let remotes: &[RemoteEntry] = remotes;
     unsafe {
         let menu = CreatePopupMenu().ok()?;
         for (mi, kind) in widgets::MODULES.iter().enumerate() {
+            // most machines have no NPU: no entry at all rather than a greyed one
+            if *kind == Kind::Npu && !npu_ok && !widgets::CATALOG.iter().any(|(k, n, _)| *k == Kind::Npu && cfg.widgets.iter().any(|w| w == n)) {
+                continue;
+            }
             let sub = CreatePopupMenu().ok()?;
             for (i, (k, name, title)) in widgets::CATALOG.iter().enumerate() {
                 if k != kind {
@@ -2046,6 +2067,7 @@ unsafe fn build_menu(st: &MenuState) -> Option<HMENU> {
             let enabled = widgets::CATALOG.iter().any(|(k, n, _)| k == kind && cfg.widgets.iter().any(|w| w == n));
             let available = match kind {
                 Kind::Gpu => gpu_ok,
+                Kind::Npu => npu_ok,
                 Kind::Battery => battery_ok,
                 _ => true,
             };
@@ -2265,6 +2287,7 @@ struct MenuState {
     hybrid: bool,
     splittable: bool,
     gpu_ok: bool,
+    npu_ok: bool,
     battery_ok: bool,
     update: Option<String>,
     remotes: Vec<RemoteEntry>,
@@ -2292,6 +2315,7 @@ fn menu_state(fresh: bool) -> Option<MenuState> {
             hybrid: app.metrics.cpu_hybrid(),
             splittable: app.metrics.cpu_breaks().iter().any(|b| *b),
             gpu_ok: app.metrics.gpu_available,
+            npu_ok: app.metrics.npu_available,
             battery_ok: app.metrics.battery_available,
             update: app.update_available.clone(),
             remotes,

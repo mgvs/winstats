@@ -93,7 +93,7 @@ mod style_tests {
                 if style.mono() {
                     modes = [ColorMode::Mono; crate::widgets::MODULE_COUNT];
                 } else if let Some(c) = style.module_colors(light) {
-                    for i in 0..6 {
+                    for i in 0..crate::widgets::MODULE_COUNT {
                         modes[i] = ColorMode::Fixed(c[i]);
                     }
                 }
@@ -145,6 +145,80 @@ mod style_tests {
             x += c.w + gap;
         }
         all.save_bmp(&out.join("style_sheet.bmp"), Color::rgb(0x6B, 0x14, 0x10)).unwrap();
+        crate::i18n::set_language("en");
+    }
+
+    /// `cargo test npu_preview -- --ignored`: the NPU popup and widgets with a made-up load, to
+    /// target/previews/npu.bmp.
+    #[test]
+    #[ignore]
+    fn npu_preview() {
+        use super::super::{draw_npu, Ui};
+        use crate::canvas::{Canvas, Color};
+        use crate::metrics::npu::{AccelKind, Accelerator};
+        use crate::metrics::processes::ProcInfo;
+        use crate::widgets::{ColorMode, Theme};
+        let out = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join("previews");
+        std::fs::create_dir_all(&out).unwrap();
+        crate::i18n::set_language("ru");
+        let mut d = crate::metrics::MetricsData::default();
+        d.npu_available = true;
+        d.top_n = 8;
+        d.npus = vec![Accelerator { name: "Intel(R) AI Boost".into(), kind: AccelKind::Npu, vendor_id: 0x8086, device_id: 0xAD1D, luid: 1, driver: "32.0.100.5600".into(), dedicated: 0, shared: 50_641_629_184, load: Some(0.99), dedicated_used: Some(0), shared_used: Some(1_181_116_006) }];
+        for i in 0..120 {
+            let v = if i < 95 { 0.0 } else { 0.97 + (i % 3) as f32 * 0.01 };
+            crate::metrics::push(&mut d.npu_history, v);
+            crate::metrics::push(&mut d.npu_mem_history, if i < 95 { 0.0 } else { 0.023 });
+        }
+        d.npu = Some(0.99);
+        d.top_npu = vec![ProcInfo { pid: 4242, name: "python.exe".into(), cpu: 0.0, mem: 0, io: 0.0, gpu: 0.99, vram: 1_181_000_000, system: false }];
+        let mut sheet: Vec<Canvas> = Vec::new();
+        for light in [false, true] {
+            let (text, dim) = if light { (Color::rgb(0x1B, 0x1B, 0x1B), Color::rgba(0x1B, 0x1B, 0x1B, 165)) } else { (Color::rgb(255, 255, 255), Color::rgba(255, 255, 255, 197)) };
+            let theme = Theme {
+                text, dim, accent: crate::widgets::named_color("blue").unwrap(), outline: None, light, scale: 1.25, inner_h: 30, labels: true, font_scale: 1.0, split_pe: true, chart_w: 48.0, bar_w: 3.0,
+                modes: [ColorMode::Accent; crate::widgets::MODULE_COUNT], label: None, net_rx: true, net_tx: true, net_bits: false, net_upload_first: false, temp_f: false, animate: false, battery_hours: 6, style: crate::style::Style::Windows, battery_view: Default::default(),
+            };
+            let w = theme.s(400.0 - 28.0);
+            let mut c = Canvas::new();
+            c.resize(w, theme.s(700.0));
+            c.clear();
+            let mut icons = crate::procicon::IconCache::default();
+            let (mut locks, mut frozen) = (Vec::new(), None);
+            let mut expanded = std::collections::HashSet::new();
+            expanded.insert("more:npu".to_string());
+            let mut ui = Ui { c: &mut c, t: &theme, w, y: 0, hover: None, pie: None, tips: Vec::new(), hits: Vec::new(), icons: &mut icons, indent: 0, locks: &mut locks, frozen: &mut frozen, expanded: &expanded, proc_filter: (true, true), mem_bar: false, gpu_by_vram: false, charts: Vec::new(), last_chart: (0, 0, 0, 0), ages: (0.0, 1.0), mouse: None, copied: None, anim: None, anim_bg: Vec::new(), phase: 0.4, max_rows: None, ping_edit: None, flipped: Box::leak(Box::new(std::collections::HashSet::new())), fold_open: false, fold: Vec::new(), order: &[], drag: None, frows: Vec::new() };
+            draw_npu(&mut ui, &d);
+            let used = ui.y;
+            // the strip's NPU widgets under the popup
+            let strip_h = theme.s(48.0);
+            let pad = theme.s(14.0);
+            let mut card = Canvas::new();
+            card.resize(w + pad * 2, used + strip_h + pad * 3);
+            card.clear();
+            let bg = if light { Color::rgb(0xEE, 0xEE, 0xEE) } else { Color::rgb(0x1C, 0x1C, 0x1C) };
+            card.fill_rect(0, 0, w + pad * 2, used + strip_h + pad * 3, bg);
+            card.blit_rect(&c, 0, 0, w, used, pad, pad);
+            let mut x = pad;
+            let y = used + pad * 2 + (strip_h - theme.inner_h) / 2;
+            for wd in crate::widgets::build(&["npu".into(), "npu_line".into()]) {
+                wd.draw(&mut card, x, y, &theme, &d);
+                x += wd.width(&mut card, &theme, &d) + theme.s(8.0);
+            }
+            sheet.push(card);
+        }
+        let gap = 16;
+        let width: i32 = sheet.iter().map(|c| c.w + gap).sum();
+        let height = sheet.iter().map(|c| c.h).max().unwrap();
+        let mut all = Canvas::new();
+        all.resize(width, height);
+        all.clear();
+        let mut x = 0;
+        for c in &sheet {
+            all.blit_rect(c, 0, 0, c.w, c.h, x, 0);
+            x += c.w + gap;
+        }
+        all.save_bmp(&out.join("npu.bmp"), Color::rgb(0x80, 0x80, 0x80)).unwrap();
         crate::i18n::set_language("en");
     }
 }

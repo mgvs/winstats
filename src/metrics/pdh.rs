@@ -12,6 +12,8 @@ pub struct Pdh {
     gpu: Option<isize>,
     /// "GPU Adapter Memory(*)\Dedicated Usage": a handful of instances, cheap every tick
     gpu_mem: Option<isize>,
+    /// "GPU Adapter Memory(*)\Shared Usage": what an NPU works in
+    gpu_shared_mem: Option<isize>,
     /// per-instance "PhysicalDisk(*)" counters for the popup
     disk_read_all: Option<isize>,
     disk_write_all: Option<isize>,
@@ -26,6 +28,8 @@ pub struct Pdh {
     /// Per adapter LUID: dedicated memory in use, bytes. A sleeping laptop GPU holds none, and
     /// reading the counter does not wake it.
     pub gpu_dedicated: HashMap<u64, u64>,
+    /// Per adapter LUID: shared (system) memory in use, bytes.
+    pub gpu_shared: HashMap<u64, u64>,
 }
 
 impl Pdh {
@@ -51,8 +55,9 @@ impl Pdh {
                 crate::log!("GPU Engine counters unavailable; gpu widget will show --");
             }
             let gpu_mem = add(r"\GPU Adapter Memory(*)\Dedicated Usage");
+            let gpu_shared_mem = add(r"\GPU Adapter Memory(*)\Shared Usage");
             let _ = PdhCollectQueryData(query);
-            Some(Self { query, disk_read, disk_write, gpu, gpu_mem, disk_read_all, disk_write_all, cpu_perf, cpu_base, disk_read_bps: 0.0, disk_write_bps: 0.0, gpu_loads: HashMap::new(), gpu_dedicated: HashMap::new() })
+            Some(Self { query, disk_read, disk_write, gpu, gpu_mem, gpu_shared_mem, disk_read_all, disk_write_all, cpu_perf, cpu_base, disk_read_bps: 0.0, disk_write_bps: 0.0, gpu_loads: HashMap::new(), gpu_dedicated: HashMap::new(), gpu_shared: HashMap::new() })
         }
     }
 
@@ -210,6 +215,13 @@ impl Pdh {
                 *m.entry(luid_of(&name)).or_default() += v.max(0.0) as u64;
             }
             self.gpu_dedicated = m;
+        }
+        if let Some(c) = self.gpu_shared_mem {
+            let mut m: HashMap<u64, u64> = HashMap::new();
+            for (name, v) in Self::array(c) {
+                *m.entry(luid_of(&name)).or_default() += v.max(0.0) as u64;
+            }
+            self.gpu_shared = m;
         }
     }
 }

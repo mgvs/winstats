@@ -64,6 +64,9 @@ pub struct Config {
     pub launches: u32,
     /// The "watch other computers too?" question was asked
     pub agent_hint_shown: bool,
+    /// The NPU widget was put on the strip once (a configuration from before the NPU module gets
+    /// it on the first start on a machine with an NPU; removed after that, it stays away)
+    pub npu_shown: bool,
     /// This machine's popup rows ("cpu.idle", "gpu.load") whose place is flipped from the
     /// default: shown with the fold closed instead of only under "More", or the other way round.
     /// Each remote machine has its own (`RemoteCfg::popup_rows`).
@@ -138,6 +141,7 @@ impl Default for Config {
                 "cpu_line".into(),
                 "mem".into(),
                 "gpu".into(),
+                "npu".into(),
                 "net".into(),
                 "disk".into(),
                 "battery".into(),
@@ -168,6 +172,7 @@ impl Default for Config {
             gpu_procs_by_vram: false,
             launches: 0,
             agent_hint_shown: false,
+            npu_shown: false,
             popup_rows: Vec::new(),
             popup_order: Vec::new(),
             stretched: Vec::new(),
@@ -284,7 +289,7 @@ impl Config {
         }
         match toml::to_string_pretty(self) {
             Ok(s) => {
-                let header = "# winstats configuration\n# widgets: cpu_bars, cpu_line, cpu_mini, gpu, gpu_line, mem, mem_line,\n#          disk, disk_chart, net, net_chart, battery\n\n";
+                let header = "# winstats configuration\n# widgets: cpu_bars, cpu_line, cpu_mini, gpu, gpu_line, npu, npu_line, mem,\n#          mem_line, disk, disk_chart, net, net_chart, battery\n\n";
                 if let Err(e) = std::fs::write(&path, format!("{header}{s}")) {
                     crate::log!("config save failed: {e}");
                 }

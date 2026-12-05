@@ -213,7 +213,11 @@ impl Processes {
 /// and GPU memory on it, merged by image name like the other lists, busiest first (or the most
 /// video memory first, `by_vram`); processes without GPU work or memory there are left out.
 pub fn top_gpu(load: &HashMap<(u32, u64), f32>, mem: &HashMap<(u32, u64), (u64, u64)>, names: &HashMap<u32, (String, bool)>, filter: (bool, bool), n: usize, by_vram: bool, luid: Option<u64>) -> Vec<ProcInfo> {
-    let mine = |l: u64| luid.map_or(true, |want| want == l);
+    top_gpu_in(load, mem, names, filter, n, by_vram, |l| luid.map_or(true, |want| want == l))
+}
+
+/// `top_gpu` over the adapters `mine` picks (the NPUs).
+pub fn top_gpu_in(load: &HashMap<(u32, u64), f32>, mem: &HashMap<(u32, u64), (u64, u64)>, names: &HashMap<u32, (String, bool)>, filter: (bool, bool), n: usize, by_vram: bool, mine: impl Fn(u64) -> bool) -> Vec<ProcInfo> {
     let mut per_pid: HashMap<u32, (f32, u64)> = HashMap::new();
     for (&(pid, l), &g) in load {
         if mine(l) {

@@ -11,6 +11,7 @@ pub fn run(path: &str) {
     let _ = writeln!(out, "winstats {} --diag, Windows build {}", env!("CARGO_PKG_VERSION"), crate::util::windows_build());
     let mut m = Metrics::new("C:", 8, &[], &[]);
     m.gpu_details = true;
+    m.npu_details = true;
     // rates need two samples, the process lists and the sensor threads a few more
     for _ in 0..5 {
         m.update(true);
@@ -57,6 +58,14 @@ pub fn run(path: &str) {
     }
     for p in d.top_gpu.iter().take(5) {
         let _ = writeln!(out, "gpu process: {} {:.1}% vram {}", p.name, p.gpu * 100.0, p.vram);
+    }
+
+    let _ = writeln!(out, "\n[npu]\navailable: {} load: {:?} memory: {:?}", d.npu_available, d.npu, crate::metrics::npu::mem_fraction(&d.npus));
+    for a in &d.npus {
+        let _ = writeln!(out, "accelerator: {} {:?} {:04X}:{:04X} driver {} luid {:x} dedicated {} shared {} load {:?} mem {:?}/{:?}", a.name, a.kind, a.vendor_id, a.device_id, a.driver, a.luid, a.dedicated, a.shared, a.load, a.dedicated_used, a.shared_used);
+    }
+    for p in d.top_npu.iter().take(5) {
+        let _ = writeln!(out, "npu process: {} {:.1}% memory {}", p.name, p.gpu * 100.0, p.vram);
     }
 
     let _ = writeln!(out, "\n[disks]\nread {:.0} B/s write {:.0} B/s", d.disk_read, d.disk_write);

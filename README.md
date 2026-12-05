@@ -162,13 +162,17 @@ Widget types per module:
 |---|---|
 | CPU | `cpu_bars` (one bar per core), `cpu_line` (history), `cpu_mini` (percent) |
 | GPU | `gpu` (percent), `gpu_line` (history) |
+| NPU | `npu` (percent), `npu_line` (history) |
 | RAM | `mem` (percent), `mem_line` (history), `mem_text` (used on top, free below, like the Memory widget in Stats) |
 | Disk | `disk` (read/write as numbers), `disk_chart` (chart) |
 | Network | `net` (receive/transmit as numbers), `net_chart` (chart) |
 | Battery | `battery` |
 
 Modules the machine cannot feed are greyed out in the menu and left out of the widget list on first start: GPU when
-the PDH "GPU Engine" counters do not exist, Battery on machines without one.
+the PDH "GPU Engine" counters do not exist, Battery on machines without one. The NPU module is there only on machines
+with an NPU or a compute-only accelerator (an Intel AI Boost, AMD XDNA or Qualcomm Hexagon NPU, a data-centre card
+such as an H100 switched to MCDM compute mode); an existing configuration gets its `npu` widget once, on the first
+start on such a machine.
 
 ## Configuration
 
@@ -177,7 +181,7 @@ the PDH "GPU Engine" counters do not exist, Battery on machines without one.
 ```toml
 position = "right"      # "right" = next to the system tray, "left" = left edge of the taskbar
 offset = 0              # shift from that edge, in DIP
-widgets = ["cpu_bars", "cpu_line", "mem", "gpu", "net", "disk", "battery"]
+widgets = ["cpu_bars", "cpu_line", "mem", "gpu", "npu", "net", "disk", "battery"]
 update_ms = 1000
 labels = true           # vertical CPU / NET / DSK labels like in Stats
 stretched = []          # vertical taskbar: charts that fill the rest of their row ("cpu_line", "pi4/net_chart")
@@ -246,6 +250,7 @@ Data sources:
 | `cpu_line` | total CPU load history | same |
 | `mem` | used memory in % | `GlobalMemoryStatusEx` |
 | `gpu` | GPU load as in Task Manager | PDH `\GPU Engine(*)\Utilization Percentage` |
+| `npu` | load of the busiest NPU / compute accelerator | the same counters, for the compute-only adapters `D3DKMTEnumAdapters3` lists (DXGI and DXCore leave NPUs out) |
 | `net` | receive/transmit rate over physical adapters | `GetIfTable2` |
 | `disk` | read/write over all physical disks | PDH `\PhysicalDisk(_Total)` |
 | `battery` | charge and state; hidden without a battery | `GetSystemPowerStatus` |

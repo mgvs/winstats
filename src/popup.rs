@@ -62,6 +62,8 @@ struct ChartHold {
     mem: VecDeque<f32>,
     gpu: VecDeque<f32>,
     vram: VecDeque<f32>,
+    npu: VecDeque<f32>,
+    npu_mem: VecDeque<f32>,
     net: VecDeque<(f32, f32)>,
     disk: VecDeque<(f32, f32)>,
     /// the mouse left: when, and how many samples were skipped by then
@@ -70,7 +72,7 @@ struct ChartHold {
 
 impl ChartHold {
     fn new(m: &MetricsData) -> Self {
-        ChartHold { at: m.samples, cpu: m.cpu_history.clone(), mem: m.mem_history.clone(), gpu: m.gpu_history.clone(), vram: m.vram_history.clone(), net: m.net_history.clone(), disk: m.disk_history.clone(), release: None }
+        ChartHold { at: m.samples, cpu: m.cpu_history.clone(), mem: m.mem_history.clone(), gpu: m.gpu_history.clone(), vram: m.vram_history.clone(), npu: m.npu_history.clone(), npu_mem: m.npu_mem_history.clone(), net: m.net_history.clone(), disk: m.disk_history.clone(), release: None }
     }
 
     /// `m` with its histories `behind` samples short of the live ones, seen through the window
@@ -82,6 +84,8 @@ impl ChartHold {
         v.mem_history = held(&self.mem, &m.mem_history, skipped, behind);
         v.gpu_history = held(&self.gpu, &m.gpu_history, skipped, behind);
         v.vram_history = held(&self.vram, &m.vram_history, skipped, behind);
+        v.npu_history = held(&self.npu, &m.npu_history, skipped, behind);
+        v.npu_mem_history = held(&self.npu_mem, &m.npu_mem_history, skipped, behind);
         v.net_history = held(&self.net, &m.net_history, skipped, behind);
         v.disk_history = held(&self.disk, &m.disk_history, skipped, behind);
         v.charts_behind = behind.min(skipped);
@@ -1028,6 +1032,7 @@ impl Popup {
                 Kind::Cpu => draw_cpu(&mut ui, m),
                 Kind::Mem => draw_mem(&mut ui, m),
                 Kind::Gpu => draw_gpu(&mut ui, m),
+                Kind::Npu => draw_npu(&mut ui, m),
                 Kind::Net => draw_net(&mut ui, m),
                 Kind::Disk => draw_disk(&mut ui, m),
                 Kind::Battery => battery_view::draw(&mut ui, m),
@@ -2615,6 +2620,74 @@ fn draw_gpu(ui: &mut Ui, m: &MetricsData) {
         }
         ui.processes(&list, ProcMode::Gpu, m.top_n, local);
     }
+}
+
+/// NPUs and compute-only accelerators: each one under the title with its own load, the busiest
+/// one's load filled in the chart with the memory in use as a line over it, and the apps on them.
+fn draw_npu(ui: &mut Ui, m: &MetricsData) {
+    use crate::metrics::npu::AccelKind;
+    let several = m.npus.len() > 1;
+    let lines: Vec<(String, String, Color, Option<Action>)> = m
+        .npus
+        .iter()
+        .map(|a| {
+            // a card with memory of its own says how much, as a GPU does
+            let name = match vram_size(a.dedicated) {
+                Some(size) => format!("{} \u{00B7} {size}", a.name),
+                None => a.name.clone(),
+            };
+            let right = if several { a.load.map(pct).unwrap_or_default() } else { String::new() };
+            (name, right, ui.t.text, None)
+        })
+        .collect();
+    let key = if m.npus.iter().any(|a| a.kind == AccelKind::Compute) { "popup.accelerators" } else { "popup.npu" };
+    ui.title_list(&head(m, key), "", &lines);
+    let hist: Vec<f32> = m.npu_history.iter().cloned().collect();
+    let mem: Vec<f32> = m.npu_mem_history.iter().cloned().collect();
+    let load_color = ui.t.chart_color(Kind::Npu, 0.0);
+    let mem_color = ui.t.chart_color(Kind::Mem, 0.0);
+    let mem_color = if mem_color == load_color { Color::rgb(0xFF, 0x95, 0x00) } else { mem_color };
+    ui.chart_with_line(&hist, &mem, 70.0, load_color, mem_color);
+    let total: u64 = m.npus.iter().filter_map(|a| a.memory()).map(|x| x.1).sum();
+    ui.probe(&[(&hist, load_color), (&mem, mem_color)], |at| {
+        let mut parts = Vec::new();
+        if let Some(i) = at(hist.len()) {
+            parts.push(format!("{}: {}", t("popup.load"), pct(hist[i])));
+        }
+        if let Some(i) = at(mem.len()) {
+            let used = (mem[i].clamp(0.0, 1.0) as f64 * total as f64) as u64;
+            parts.push(format!("{}: {} ({})", t("popup.memory"), format_bytes(used), pct(mem[i])));
+        }
+        parts.join(" \u{00B7} ")
+    });
+    let more = ui.expanded.contains("more:npu");
+    ui.fold_open = more;
+    let text = ui.t.text;
+    match m.npu {
+        Some(v) => ui.frow("npu.load", true, &t("popup.load"), &pct(v), ui.t.usage(v, text)),
+        None => ui.frow("npu.load", true, &t("popup.load"), &t("popup.na"), text),
+    }
+    // "1.1 / 47.2 GB": the system memory an NPU works in, a card's own memory
+    let (used, total) = m.npus.iter().filter_map(|a| a.memory()).fold((0u64, 0u64), |s, x| (s.0 + x.0, s.1 + x.1));
+    if total > 0 {
+        let shared = m.npus.iter().all(|a| a.dedicated == 0);
+        let value = format!("{} / {}", format_bytes(used), format_bytes(total));
+        let value = if shared { format!("{} {value}", t("popup.shared")) } else { value };
+        ui.frow("npu.memory", true, &t("popup.memory"), &value, text);
+    }
+    if let [a] = &m.npus[..] {
+        let ids = format!("{:04X}:{:04X}", a.vendor_id, a.device_id);
+        let vendor = a.vendor();
+        ui.frow("npu.vendor_device", false, &t("popup.vendor_device"), &if vendor.is_empty() { ids } else { format!("{vendor} {ids}") }, text);
+        if !a.driver.is_empty() {
+            ui.frow("npu.driver", false, &t("popup.driver"), &a.driver, text);
+        }
+    }
+    ui.flush_fold();
+    ui.more_toggle("more:npu", more);
+    let local = m.host.is_empty();
+    ui.proc_section(&t("popup.top_processes"), local);
+    ui.processes(&m.top_npu, ProcMode::Gpu, m.top_n, local);
 }
 
 /// A card's own video memory as its box says it: whole gigabytes ("16 GB" for the 15.8 GiB

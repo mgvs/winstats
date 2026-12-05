@@ -178,6 +178,8 @@ pub fn named_color(name: &str) -> Option<Color> {
 pub enum Kind {
     Cpu,
     Gpu,
+    /// NPUs and compute-only accelerators
+    Npu,
     Mem,
     Disk,
     Net,
@@ -190,6 +192,7 @@ impl Kind {
         crate::i18n::t(match self {
             Kind::Cpu => "module.cpu",
             Kind::Gpu => "module.gpu",
+            Kind::Npu => "module.npu",
             Kind::Mem => "module.ram",
             Kind::Disk => "module.disk",
             Kind::Net => "module.network",
@@ -205,6 +208,8 @@ pub const CATALOG: &[(Kind, &str, &str)] = &[
     (Kind::Cpu, "cpu_mini", "widget.mini"),
     (Kind::Gpu, "gpu", "widget.mini"),
     (Kind::Gpu, "gpu_line", "widget.line_chart"),
+    (Kind::Npu, "npu", "widget.mini"),
+    (Kind::Npu, "npu_line", "widget.line_chart"),
     (Kind::Mem, "mem", "widget.mini"),
     (Kind::Mem, "mem_line", "widget.line_chart"),
     (Kind::Mem, "mem_text", "widget.used_free"),
@@ -215,9 +220,9 @@ pub const CATALOG: &[(Kind, &str, &str)] = &[
     (Kind::Battery, "battery", "widget.battery"),
 ];
 
-pub const MODULES: &[Kind] = &[Kind::Cpu, Kind::Gpu, Kind::Mem, Kind::Disk, Kind::Net, Kind::Battery];
+pub const MODULES: &[Kind] = &[Kind::Cpu, Kind::Gpu, Kind::Npu, Kind::Mem, Kind::Disk, Kind::Net, Kind::Battery];
 /// Per-module settings (colour modes) are kept in arrays of this size.
-pub const MODULE_COUNT: usize = 6;
+pub const MODULE_COUNT: usize = 7;
 const _: () = assert!(MODULES.len() == MODULE_COUNT);
 
 /// True for the history-chart widgets (the ones that can be stretched on a vertical taskbar).
@@ -392,6 +397,8 @@ pub fn build(names: &[String]) -> Vec<Box<dyn Widget>> {
             "cpu_mini" => out.push(Box::new(Mini(Kind::Cpu))),
             "gpu" => out.push(Box::new(Mini(Kind::Gpu))),
             "gpu_line" => out.push(Box::new(Line(Kind::Gpu))),
+            "npu" => out.push(Box::new(Mini(Kind::Npu))),
+            "npu_line" => out.push(Box::new(Line(Kind::Npu))),
             "mem" => out.push(Box::new(Mini(Kind::Mem))),
             "mem_line" => out.push(Box::new(Line(Kind::Mem))),
             "mem_text" => out.push(Box::new(MemText)),
@@ -438,6 +445,7 @@ fn short_label(k: Kind) -> &'static str {
     match k {
         Kind::Cpu => "CPU",
         Kind::Gpu => "GPU",
+        Kind::Npu => "NPU",
         Kind::Mem => "RAM",
         Kind::Disk => "DSK",
         Kind::Net => "NET",
@@ -450,6 +458,7 @@ fn value(k: Kind, m: &MetricsData) -> Option<f32> {
     match k {
         Kind::Cpu => Some(m.cpu_total),
         Kind::Gpu => m.gpu,
+        Kind::Npu => m.npu,
         Kind::Mem => Some(m.mem.pct),
         _ => None,
     }
@@ -459,6 +468,7 @@ fn history(k: Kind, m: &MetricsData) -> Vec<f32> {
     match k {
         Kind::Cpu => m.cpu_history.iter().cloned().collect(),
         Kind::Gpu => m.gpu_history.iter().cloned().collect(),
+        Kind::Npu => m.npu_history.iter().cloned().collect(),
         Kind::Mem => m.mem_history.iter().cloned().collect(),
         _ => Vec::new(),
     }
