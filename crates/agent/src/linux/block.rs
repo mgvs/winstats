@@ -1,6 +1,6 @@
-//! Disks behind the mounted file systems: the whole device a partition or LVM volume lives on,
-//! its model, bus, serial, firmware, SSD / TRIM and temperature from sysfs, and the activity
-//! of the mounted device from /proc/diskstats.
+//! Disks behind the mounted file systems: the whole device a partition, LVM volume or ZFS
+//! dataset lives on, its model, bus, serial, firmware, SSD / TRIM and temperature from sysfs, and
+//! the activity of the mounted device (or of the pool's partitions) from /proc/diskstats.
 
 use super::{dirs, read, read_num, Root};
 use std::collections::HashMap;
@@ -31,6 +31,25 @@ pub fn resolve(root: &Root, dev: &str, mount: &str) -> Option<(String, String)> 
         }
     }
     Some((name, whole))
+}
+
+/// A ZFS dataset has no block device of its own: the partitions of its pool and the disk under
+/// the first: "rpool/ROOT/pve-1" → (["sda3", "sdb3"], "sda").
+pub fn zfs(root: &Root, fs: &str, dataset: &str) -> Option<(Vec<String>, String)> {
+    if fs != "zfs" {
+        return None;
+    }
+    // by the pool's guid, not its name: a guest's zvol or a stale disk may carry a pool of the same name
+    let guid = read(&root.path("/proc/spl/kstat/zfs").join(dataset.split('/').next()?).join("guid"))?;
+    let members: Vec<String> = dirs(&root.path("/sys/class/block")).into_iter().filter(|p| zfs_guid(root, p).as_deref() == Some(guid.as_str())).filter_map(|p| p.file_name().map(|n| n.to_string_lossy().to_string())).collect();
+    let (_, whole) = resolve(root, &format!("/dev/{}", members.first()?), "")?;
+    Some((members, whole))
+}
+
+/// The guid of the pool a ZFS member partition belongs to, from udev's record of the device.
+fn zfs_guid(root: &Root, part: &Path) -> Option<String> {
+    let udev = read(&root.path("/run/udev/data").join(format!("b{}", read(&part.join("dev"))?)))?;
+    udev.lines().any(|l| l == "E:ID_FS_TYPE=zfs_member").then(|| udev.lines().find_map(|l| l.strip_prefix("E:ID_FS_UUID=")).map(String::from)).flatten()
 }
 
 #[derive(Debug, Default, Clone, PartialEq)]
@@ -104,6 +123,9 @@ pub struct Activity {
     pub queue: f32,
     pub latency_ms: Option<f32>,
     pub iops: f32,
+    /// bytes/s read and written
+    pub r: f64,
+    pub w: f64,
 }
 
 /// Rates of the /proc/diskstats counters between two reads.
@@ -127,20 +149,29 @@ impl DiskStats {
         self.at = Some(at);
     }
 
-    pub fn activity(&self, name: &str) -> Option<Activity> {
-        let (cur, at) = (self.now.get(name)?, self.at?);
-        let (prev, t) = self.prev.get(name)?;
-        let dt = at.duration_since(*t).as_secs_f64();
-        if dt < 0.05 {
+    /// Activity of one device, or of the members of a ZFS pool together: busy is their average.
+    pub fn activity(&self, names: &[String]) -> Option<Activity> {
+        let at = self.at?;
+        let (mut d, mut dt, mut n) = ([0f64; 11], 0.0, 0.0);
+        for name in names {
+            let (Some(cur), Some((prev, t))) = (self.now.get(name), self.prev.get(name)) else { continue };
+            for (i, x) in d.iter_mut().enumerate() {
+                *x += cur[i].saturating_sub(prev[i]) as f64;
+            }
+            (dt, n) = (at.duration_since(*t).as_secs_f64(), n + 1.0);
+        }
+        if n == 0.0 || dt < 0.05 {
             return None;
         }
-        let d = |i: usize| cur[i].saturating_sub(prev[i]) as f64;
-        let ios = d(0) + d(4);
+        let ios = d[0] + d[4];
         Some(Activity {
-            active: (d(9) / (dt * 1000.0)).clamp(0.0, 1.0) as f32,
-            queue: (d(10) / (dt * 1000.0)) as f32,
-            latency_ms: (ios > 0.0).then(|| ((d(3) + d(7)) / ios) as f32),
+            active: (d[9] / (dt * 1000.0 * n)).clamp(0.0, 1.0) as f32,
+            queue: (d[10] / (dt * 1000.0)) as f32,
+            latency_ms: (ios > 0.0).then(|| ((d[3] + d[7]) / ios) as f32),
             iops: (ios / dt) as f32,
+            // diskstats counts 512-byte sectors whatever the device's own sector size
+            r: d[2] * 512.0 / dt,
+            w: d[6] * 512.0 / dt,
         })
     }
 }
@@ -197,12 +228,49 @@ mod tests {
         let mut s = DiskStats::default();
         fake::file(&t, "proc/diskstats", " 259 2 nvme0n1p2 100 0 800 50 200 0 1600 150 0 1000 2000 0 0 0 0\n");
         s.refresh(&root);
-        assert_eq!(s.activity("nvme0n1p2"), None);
+        assert_eq!(s.activity(&["nvme0n1p2".into()]), None);
         s.at = s.at.map(|a| a - std::time::Duration::from_secs(1));
         fake::file(&t, "proc/diskstats", " 259 2 nvme0n1p2 150 0 900 100 250 0 1700 250 1 1250 2400 0 0 0 0\n");
         s.refresh(&root);
-        let a = s.activity("nvme0n1p2").unwrap();
+        let a = s.activity(&["nvme0n1p2".into()]).unwrap();
         assert!((a.active - 0.25).abs() < 0.01 && (a.queue - 0.4).abs() < 0.01 && (a.iops - 100.0).abs() < 1.0);
+        assert!((a.r - 51200.0).abs() < 600.0 && (a.w - 51200.0).abs() < 600.0);
         assert_eq!(a.latency_ms, Some(1.5));
+    }
+
+    #[test]
+    fn zfs_pool_members() {
+        let t = fake::tree("zfs");
+        let host = "sys/devices/pci0000:00/0000:00:1f.2/ata1/host0/target0:0:0";
+        // sdd1: a foreign "tank" (another guid) that must stay out
+        for (disk, part, dev, pool, guid) in [("sda", "sda3", "8:3", "rpool", "1680"), ("sdb", "sdb1", "8:17", "tank", "1754"), ("sdc", "sdc1", "8:33", "tank", "1754"), ("sdd", "sdd1", "8:49", "tank", "9999")] {
+            let d = format!("{host}/{disk}/block/{disk}");
+            fake::file(&t, &format!("{d}/{part}/partition"), "1");
+            fake::file(&t, &format!("{d}/{part}/dev"), dev);
+            fake::file(&t, &format!("{d}/queue/rotational"), if pool == "rpool" { "0" } else { "1" });
+            let rel = d.trim_start_matches("sys/");
+            fake::link(&t, &format!("sys/class/block/{part}"), &format!("../../{rel}/{part}"));
+            fake::link(&t, &format!("sys/class/block/{disk}"), &format!("../../{rel}"));
+            fake::link(&t, &format!("sys/block/{disk}"), &format!("../{rel}"));
+            fake::file(&t, &format!("run/udev/data/b{dev}"), &format!("S:disk/by-label/{pool}\nE:ID_FS_LABEL={pool}\nE:ID_FS_UUID={guid}\nE:ID_FS_TYPE=zfs_member\n"));
+        }
+        fake::file(&t, "proc/spl/kstat/zfs/rpool/guid", "1680");
+        fake::file(&t, "proc/spl/kstat/zfs/tank/guid", "1754");
+        let root = Root(t.clone());
+        assert_eq!(zfs(&root, "zfs", "rpool/ROOT/pve-1"), Some((vec!["sda3".into()], "sda".into())));
+        assert_eq!(zfs(&root, "zfs", "tank"), Some((vec!["sdb1".into(), "sdc1".into()], "sdb".into())));
+        assert_eq!(zfs(&root, "zfs", "fast"), None);
+        assert_eq!(zfs(&root, "ext4", "tank"), None);
+
+        // the pool's members together: bytes add up, busy is their average
+        let mut s = DiskStats::default();
+        fake::file(&t, "proc/diskstats", "   8 17 sdb1 100 0 800 50 200 0 1600 150 0 1000 2000 0 0 0 0\n   8 33 sdc1 100 0 800 50 200 0 1600 150 0 1000 2000 0 0 0 0\n");
+        s.refresh(&root);
+        s.at = s.at.map(|a| a - std::time::Duration::from_secs(1));
+        fake::file(&t, "proc/diskstats", "   8 17 sdb1 150 0 900 100 250 0 1700 250 1 1500 2400 0 0 0 0\n   8 33 sdc1 150 0 900 100 250 0 1700 250 1 1000 2400 0 0 0 0\n");
+        s.refresh(&root);
+        let a = s.activity(&["sdb1".into(), "sdc1".into()]).unwrap();
+        assert!((a.active - 0.25).abs() < 0.01 && (a.iops - 200.0).abs() < 2.0);
+        assert!((a.r - 102400.0).abs() < 1200.0 && (a.w - 102400.0).abs() < 1200.0);
     }
 }
