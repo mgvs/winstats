@@ -370,7 +370,8 @@ The popups of a remote machine fill the same rows as for this PC where the syste
 - **Memory:** where it goes (processes, kernel, file cache), swap, the real commit charge (Linux), module type and
   speed (System Information on a Mac; SMBIOS on Linux, as root).
 - **Disks:** model, bus, serial, firmware, SSD / TRIM, NVMe and `drivetemp` temperatures, activity, latency, IOPS and
-  queue from `/proc/diskstats` (a Mac: IOPS and latency of the internal disk).
+  queue from `/proc/diskstats` (a Mac: IOPS and latency of the internal disk). A ZFS pool is one disk: its partitions
+  as udev records them, the hardware of the first.
 - **GPU:** PCI ids, driver (the L4T release on a Jetson), PCIe link of a card.
 - **Network:** the adapter; on Linux the Wi-Fi network, standard and band through `iw` when it is installed.
 - **Battery:** power, energy, design capacity and charge cycles (Mac, Linux laptops).

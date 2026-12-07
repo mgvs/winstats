@@ -249,13 +249,15 @@ fn list_ifaces(nets: &Networks, root: &Root) -> Vec<IfaceInfo> {
     ifaces
 }
 
-/// A listed disk and where its numbers come from: the mounted block device (diskstats) and
-/// the whole disk under it (sysfs).
+/// A listed disk and where its numbers come from: the mounted block device, or the partitions
+/// of a ZFS pool (diskstats), and the whole disk under it (sysfs).
 #[derive(Clone, PartialEq)]
 struct DiskSrc {
     id: String,
-    stats: String,
+    stats: Vec<String>,
     whole: String,
+    /// sysinfo counts no bytes for a ZFS dataset: they come from diskstats too
+    zfs: bool,
 }
 
 /// Mounted storage, one entry per device, with what the hardware tells about it.
@@ -276,11 +278,16 @@ fn list_disks(disks: &Disks, root: &Root, #[allow(unused_variables)] internal: O
             _ => None,
         };
         let mut info = DiskInfo { id: dname.clone(), model: if dname == mount { mount.clone() } else { format!("{dname} ({mount})") }, bus: if d.is_removable() { "USB".into() } else { String::new() }, size: d.total_space(), ssd: kind, ..Default::default() };
-        if let Some((stats, whole)) = crate::linux::block::resolve(root, &dname, &mount) {
+        let found = crate::linux::block::resolve(root, &dname, &mount).map(|(stats, whole)| (vec![stats], whole, false)).or_else(|| crate::linux::block::zfs(root, &fs, &dname).map(|(stats, whole)| (stats, whole, true)));
+        if let Some((stats, whole, zfs)) = found {
+            // another dataset of a pool already listed: the same partitions again
+            if zfs && src.iter().any(|x: &DiskSrc| x.stats == stats) {
+                continue;
+            }
             let hw = crate::linux::block::hw(root, &whole);
             apply_hw(&mut info, &mount, &hw.model, hw.bus, &hw.serial, &hw.firmware, hw.ssd);
             info.trim = hw.trim;
-            src.push(DiskSrc { id: dname.clone(), stats, whole });
+            src.push(DiskSrc { id: dname.clone(), stats, whole, zfs });
         }
         #[cfg(target_os = "macos")]
         if let Some(hw) = internal.filter(|_| mount == "/") {
@@ -540,6 +547,9 @@ impl Collector {
             if let Some(src) = self.disk_src.iter().find(|x| x.id == s.id) {
                 if let Some(a) = self.diskstats.activity(&src.stats) {
                     (s.active, s.queue, s.latency_ms, s.iops) = (Some(a.active), Some(a.queue), a.latency_ms, Some(a.iops));
+                    if src.zfs {
+                        (s.r, s.w) = (a.r, a.w);
+                    }
                 }
                 s.temp = crate::linux::block::temp(&self.root, &src.whole);
             }
