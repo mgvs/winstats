@@ -22,6 +22,9 @@ pub const STALE_SECS: f64 = 10.0;
 /// No data for this long: the machine's widgets leave the strip (they come back with the data).
 /// Long enough to ride out a Wi-Fi roam or a router hiccup and the reconnect after it.
 pub const GONE_SECS: f64 = 120.0;
+/// Pongs but no data for this long: the agent stopped streaming (a stalled write), the link
+/// reconnects. Above the agent's longest sample interval (60 s).
+const DATA_SECS: u64 = 180;
 
 /// An agent heard on the network.
 #[derive(Clone, Debug)]
@@ -220,6 +223,7 @@ fn session(addr: &str, token: &str, battery_since: u64, state: &Arc<Mutex<LinkSt
         })
     };
 
+    let mut last_data = Instant::now();
     let result = loop {
         if stop.load(Ordering::Relaxed) {
             break Ok(());
@@ -233,8 +237,12 @@ fn session(addr: &str, token: &str, battery_since: u64, state: &Arc<Mutex<LinkSt
             }
             Ok(Frame::Pong) => {
                 state.lock().unwrap().last_rx = Some(Instant::now());
+                if last_data.elapsed() >= Duration::from_secs(DATA_SECS) {
+                    break Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "no data, only pongs"));
+                }
             }
             Ok(frame) => {
+                last_data = Instant::now();
                 let mut s = state.lock().unwrap();
                 s.status = Status::Online;
                 s.last_rx = Some(Instant::now());

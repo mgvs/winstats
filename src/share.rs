@@ -311,6 +311,7 @@ fn client(stream: TcpStream, inner: Arc<Inner>) -> std::io::Result<()> {
     // a master that stops reading must not hold up the goodbye
     stream.set_write_timeout(Some(Duration::from_secs(2)))?;
     let mut reader = BufReader::new(stream.try_clone()?);
+    let sock = stream.try_clone()?;
     let writer = Arc::new(Mutex::new(BufWriter::new(stream)));
     match read_frame(&mut reader)? {
         Frame::Hello { v, client, token, .. } => {
@@ -341,7 +342,10 @@ fn client(stream: TcpStream, inner: Arc<Inner>) -> std::io::Result<()> {
         std::thread::spawn(move || {
             let mut last_seq = 0u64;
             let mut sent = info;
-            while alive.load(Ordering::Relaxed) && !inner.stop.load(Ordering::Relaxed) {
+            let err = loop {
+                if !alive.load(Ordering::Relaxed) || inner.stop.load(Ordering::Relaxed) {
+                    return;
+                }
                 let snap = {
                     let guard = inner.snap.lock().unwrap();
                     let (guard, _) = inner.changed.wait_timeout(guard, Duration::from_secs(2)).unwrap();
@@ -354,15 +358,17 @@ fn client(stream: TcpStream, inner: Arc<Inner>) -> std::io::Result<()> {
                 // a disk or adapter came or went since the master connected
                 let info = inner.info.lock().unwrap().clone();
                 if info != sent {
-                    if write_frame(&mut *writer.lock().unwrap(), &Frame::Info(info.clone())).is_err() {
-                        break;
+                    if let Err(e) = write_frame(&mut *writer.lock().unwrap(), &Frame::Info(info.clone())) {
+                        break e;
                     }
                     sent = info;
                 }
-                if write_frame(&mut *writer.lock().unwrap(), &Frame::Snapshot(snap)).is_err() {
-                    break;
+                if let Err(e) = write_frame(&mut *writer.lock().unwrap(), &Frame::Snapshot(snap)) {
+                    break e;
                 }
-            }
+            };
+            crate::log!("share: {peer}: {err}, closing");
+            let _ = sock.shutdown(std::net::Shutdown::Both);
         });
     }
     let result = loop {
