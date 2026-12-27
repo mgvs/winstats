@@ -180,6 +180,7 @@ fn client(stream: TcpStream, shared: Arc<Shared>) -> std::io::Result<()> {
     // a master that stops reading must not hold up the goodbye
     stream.set_write_timeout(Some(Duration::from_secs(2)))?;
     let mut reader = BufReader::new(stream.try_clone()?);
+    let sock = stream.try_clone()?;
     let writer = Arc::new(Mutex::new(BufWriter::new(stream)));
 
     let hello = read_frame(&mut reader)?;
@@ -212,7 +213,8 @@ fn client(stream: TcpStream, shared: Arc<Shared>) -> std::io::Result<()> {
     }
     shared.clients.lock().unwrap().push(writer.clone());
 
-    // writer: every new sample goes out; stops when the reader has closed the socket
+    // writer: every new sample goes out; stops when the reader has closed the socket, closes it
+    // when a write fails (else the reader keeps answering pings to a master that gets no data)
     let alive = Arc::new(Mutex::new(true));
     {
         let shared = shared.clone();
@@ -221,14 +223,14 @@ fn client(stream: TcpStream, shared: Arc<Shared>) -> std::io::Result<()> {
         std::thread::spawn(move || {
             let mut last_seq = 0u64;
             let mut sent = info;
-            loop {
+            let err = loop {
                 let snap = {
                     let guard = shared.snap.lock().unwrap();
                     let (guard, _) = shared.changed.wait_timeout(guard, Duration::from_secs(2)).unwrap();
                     guard.clone()
                 };
                 if !*alive.lock().unwrap() {
-                    break;
+                    return;
                 }
                 if snap.seq == last_seq {
                     continue;
@@ -237,15 +239,17 @@ fn client(stream: TcpStream, shared: Arc<Shared>) -> std::io::Result<()> {
                 // a disk or interface came or went
                 let info = shared.info.lock().unwrap().clone();
                 if info != sent {
-                    if write_frame(&mut *writer.lock().unwrap(), &Frame::Info(info.clone())).is_err() {
-                        break;
+                    if let Err(e) = write_frame(&mut *writer.lock().unwrap(), &Frame::Info(info.clone())) {
+                        break e;
                     }
                     sent = info;
                 }
-                if write_frame(&mut *writer.lock().unwrap(), &Frame::Snapshot(snap)).is_err() {
-                    break;
+                if let Err(e) = write_frame(&mut *writer.lock().unwrap(), &Frame::Snapshot(snap)) {
+                    break e;
                 }
-            }
+            };
+            eprintln!("{peer}: {err}, closing");
+            let _ = sock.shutdown(std::net::Shutdown::Both);
         });
     }
 
@@ -343,5 +347,54 @@ pub fn watch(host: &str, token: &str) {
             last_ping = Instant::now();
             let _ = write_frame(&mut writer, &Frame::Ping);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stalled_master_gets_disconnected() {
+        let collector = crate::collect::Collector::new("test", "test", "0");
+        let shared = Arc::new(Shared { snap: Mutex::new(Snapshot::default()), changed: std::sync::Condvar::new(), info: Mutex::new(collector.info.clone()), collector: Mutex::new(collector), cfg: Default::default(), clients: Mutex::new(Vec::new()), history: Mutex::new(crate::history::BatteryHistory::load(None)) });
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        {
+            let shared = shared.clone();
+            std::thread::spawn(move || {
+                let _ = client(listener.accept().unwrap().0, shared);
+            });
+        }
+        let stream = TcpStream::connect(addr).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut writer = BufWriter::new(stream);
+        write_frame(&mut writer, &Frame::Hello { v: VERSION, client: "test".into(), token: String::new(), battery_since: None }).unwrap();
+        assert!(matches!(read_frame(&mut reader).unwrap(), Frame::Info(_)));
+        let cores = vec![0.5; 1500];
+        let until = Instant::now() + Duration::from_secs(8);
+        for seq in 1.. {
+            if Instant::now() > until {
+                break;
+            }
+            *shared.snap.lock().unwrap() = Snapshot { seq, cpu: CpuSample { cores: cores.clone(), ..Default::default() }, ..Default::default() };
+            shared.changed.notify_all();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let until = Instant::now() + Duration::from_secs(10);
+        let closed = loop {
+            if Instant::now() > until {
+                break false;
+            }
+            if write_frame(&mut writer, &Frame::Ping).is_err() {
+                break true;
+            }
+            match read_frame(&mut reader) {
+                Err(e) if !matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => break true,
+                _ => {}
+            }
+        };
+        assert!(closed);
     }
 }
