@@ -23,6 +23,7 @@ mod widgets;
 use canvas::{BLACK, Canvas, Color, WHITE};
 use config::Config;
 use metrics::Metrics;
+use std::borrow::Cow;
 use std::cell::RefCell;
 use about::About;
 use popup::Popup;
@@ -215,6 +216,29 @@ fn agent_theme(cfg: &Config, base: &Theme, key: &str, stale: bool) -> Theme {
         t.text = grey;
     }
     t
+}
+
+/// The theme a widget is drawn with: in the grouped layout the machine label sits before the group, so the widget keeps only its module label, and none when its metric name is drawn inside it; in the framed layout it also leaves its outline to the strip.
+fn ungroup(t: &Theme, grouped: bool, framed: bool, tagged: bool) -> Cow<'_, Theme> {
+    if !grouped {
+        return Cow::Borrowed(t);
+    }
+    Cow::Owned(Theme { labels: t.labels && !tagged, label: None, frame: framed, ..t.clone() })
+}
+
+/// Whether a layout name puts one label per machine.
+fn grouped_like(layout: &str) -> bool {
+    matches!(layout, "grouped" | "framed")
+}
+
+/// The layout name in effect for this PC (`None`) or a remote machine.
+fn layout_of<'a>(cfg: &'a Config, source: Option<&str>) -> &'a str {
+    source.and_then(|k| cfg.remotes.get(k)).map(|r| r.layout.as_str()).filter(|l| !l.is_empty()).unwrap_or(&cfg.strip_layout)
+}
+
+/// This PC's label: `pc_label`, else derived from the computer name.
+fn local_label(cfg: &Config) -> String {
+    Some(cfg.pc_label.clone()).filter(|l| !l.is_empty()).or_else(|| Some(default_label(&std::env::var("COMPUTERNAME").unwrap_or_default())).filter(|l| !l.is_empty())).unwrap_or_else(|| "PC".into())
 }
 
 /// A widget being dragged along the strip.
@@ -592,6 +616,8 @@ impl App {
             scale,
             inner_h: ((h as f32) * 0.55).round() as i32,
             labels: self.cfg.labels,
+            tags: self.cfg.metric_names,
+            frame: false,
             font_scale: if self.cfg.font_scale > 0.5 { self.cfg.font_scale } else { 1.0 },
             split_pe: self.cfg.split_pe_cores,
             chart_w: self.cfg.chart_width.clamp(20, 200) as f32,
@@ -809,16 +835,29 @@ impl App {
         let h = if vertical { thick.min(theme.s(48.0)) } else { thick };
         let gap = theme.s(6.0);
         let edge = theme.s(6.0);
+        let grouped = |source: Option<&str>| !vertical && grouped_like(layout_of(&self.cfg, source));
+        let framed = |source: Option<&str>| !vertical && layout_of(&self.cfg, source) == "framed";
         // natural widths; a chart marked as stretched (vertical taskbar) grows later to fill
         // what is left of its row
         let mut widths: Vec<i32> = Vec::with_capacity(self.widgets.len());
-        for w in self.widgets.iter() {
+        // boxes the framed layout outlines together: Some(whether the box has a label column)
+        let mut boxes: Vec<Option<bool>> = vec![None; self.widgets.len()];
+        for (w, boxed) in self.widgets.iter().zip(boxes.iter_mut()) {
             widths.push(match w.source() {
-                None => w.width(&mut self.canvas, &theme, &self.metrics),
+                None => {
+                    let t = ungroup(&theme, grouped(None), framed(None), w.tagged(&theme, &self.metrics));
+                    *boxed = (t.frame && w.boxed()).then_some(t.labels);
+                    w.width(&mut self.canvas, &t, &self.metrics)
+                }
                 // a remote machine that stopped answering fades to grey, then takes no room;
                 // its place in the order is kept
                 Some(key) => match self.remotes.agents.get(key) {
-                    Some(a) if a.visible => w.width(&mut self.canvas, &agent_theme(&self.cfg, &theme, key, a.stale), &a.data),
+                    Some(a) if a.visible => {
+                        let t = agent_theme(&self.cfg, &theme, key, a.stale);
+                        let t = ungroup(&t, grouped(Some(key)), framed(Some(key)), w.tagged(&t, &a.data));
+                        *boxed = (t.frame && w.boxed()).then_some(t.labels);
+                        w.width(&mut self.canvas, &t, &a.data)
+                    }
                     _ => 0,
                 },
             });
@@ -828,6 +867,7 @@ impl App {
         // cells: (widget index, main-axis start, cross-axis start, width)
         let mut cells: Vec<(usize, i32, i32, i32)> = Vec::with_capacity(visible.len());
         let total;
+        let mut spacing: Vec<(i32, i32, Option<Theme>, bool)> = Vec::with_capacity(visible.len());
         if vertical {
             // flow layout: a row takes the next widgets while they fit side by side, rows are
             // `h` tall; stretched charts share what is left of their row, other rows are centred
@@ -872,11 +912,35 @@ impl App {
             total = if cells.is_empty() { edge * 2 } else { row_y + h + edge };
         } else {
             let mut x = edge;
+            let mut prev: Option<Option<&str>> = None;
+            let mut prev_boxed = false;
             for (i, w) in &visible {
+                let source = self.widgets[*i].source();
+                let head = prev != Some(source);
+                let joined = !head && prev_boxed && boxes[*i].is_some();
+                let before = match prev {
+                    // neighbours in a frame share one column, the divider; a label column starts 1 DIP after it
+                    _ if joined => if boxes[*i] == Some(true) { theme.s(1.0) } else { -1 },
+                    Some(p) if head && (grouped(p) || grouped(source)) => theme.s(self.cfg.group_gap.min(100) as f32),
+                    Some(_) if !head && grouped(source) => theme.s(GROUPED_GAP_DIP),
+                    _ => gap,
+                };
+                if prev.is_some() {
+                    x += before;
+                }
+                let group = (head && grouped(source)).then(|| match source {
+                    None => Theme { label: Some(local_label(&self.cfg)), ..theme.clone() },
+                    Some(key) => agent_theme(&self.cfg, &theme, key, self.remotes.agents.get(key).map_or(false, |a| a.stale)),
+                });
+                let lead = group.as_ref().map_or(0, widgets::label_width);
+                x += lead;
                 cells.push((*i, x, 0, *w));
-                x += w + gap;
+                spacing.push((lead, before, group, joined));
+                x += w;
+                prev = Some(source);
+                prev_boxed = boxes[*i].is_some();
             }
-            total = if cells.is_empty() { edge * 2 } else { x - gap + edge };
+            total = if cells.is_empty() { edge * 2 } else { x + edge };
         }
 
         let (cw, ch) = if vertical { (thick.max(1), total.max(1)) } else { (total.max(1), h.max(1)) };
@@ -893,8 +957,13 @@ impl App {
             self.layout_sig = sig.clone();
             log!("layout: {sig}");
         }
-        for (i, main, cross, w) in &cells {
+        // framed layout: (left, right, colour) of each shared outline
+        let mut frames: Vec<(i32, i32, Color)> = Vec::new();
+        for (k, (i, main, cross, w)) in cells.iter().enumerate() {
             let (wx, wy) = if vertical { (*cross, main + y) } else { (*main, y) };
+            if let Some((lead, _, Some(t), _)) = spacing.get(k) {
+                widgets::draw_label(&mut self.canvas, wx - lead, wy, t, &t.label(self.widgets[*i].kind()));
+            }
             // a stretched chart is drawn with the chart width that fills its cell
             let mut fitted;
             let th: &Theme = if stretched(*i) {
@@ -904,20 +973,38 @@ impl App {
             } else {
                 &theme
             };
+            if let Some(labelled) = boxes[*i] {
+                match frames.last_mut().filter(|_| spacing[k].3) {
+                    Some(f) => {
+                        self.canvas.fill_rect(f.1 - 1, wy + 1, 1, theme.inner_h - 2, f.2);
+                        f.1 = wx + w;
+                    }
+                    None => {
+                        let color = self.widgets[*i].source().map_or_else(|| th.stroke(), |key| agent_theme(&self.cfg, th, key, self.remotes.agents.get(key).map_or(false, |a| a.stale)).stroke());
+                        frames.push((wx - if labelled { theme.s(1.0) } else { 0 }, wx + w, color));
+                    }
+                }
+            }
             match self.widgets[*i].source() {
-                None => self.widgets[*i].draw(&mut self.canvas, wx, wy, th, &self.metrics),
+                None => self.widgets[*i].draw(&mut self.canvas, wx, wy, &ungroup(th, grouped(None), framed(None), self.widgets[*i].tagged(th, &self.metrics)), &self.metrics),
                 Some(key) => {
                     if let Some(a) = self.remotes.agents.get(key) {
-                        self.widgets[*i].draw(&mut self.canvas, wx, wy, &agent_theme(&self.cfg, th, key, a.stale), &a.data);
+                        let t = agent_theme(&self.cfg, th, key, a.stale);
+                        self.widgets[*i].draw(&mut self.canvas, wx, wy, &ungroup(&t, grouped(Some(key)), framed(Some(key)), self.widgets[*i].tagged(&t, &a.data)), &a.data);
                     }
                 }
             }
             let cell = if vertical {
                 (main - gap / 2, main + h + gap / 2, cross - gap / 2, cross + w + gap / 2)
             } else {
-                (main - gap / 2, main + w + gap / 2, 0, h)
+                let (lead, before) = (spacing[k].0, spacing[k].1);
+                let after = spacing.get(k + 1).map_or(gap, |s| s.1);
+                (main - lead - before / 2, main + w + after.div_euclid(2), 0, h)
             };
             self.layout.push((*i, self.widgets[*i].kind(), cell.0, cell.1, cell.2, cell.3));
+        }
+        for (x0, x1, color) in frames {
+            self.canvas.stroke_round_rect(x0, y, x1 - x0, theme.inner_h, color);
         }
         if let Some(d) = self.drag.as_ref().filter(|d| d.active) {
             // dim the dragged widget and mark the insertion slot nearest to the pointer
@@ -925,8 +1012,8 @@ impl App {
                 let bg = if self.strip_light() { Color::rgba(255, 255, 255, 140) } else { Color::rgba(0, 0, 0, 140) };
                 if vertical {
                     self.canvas.fill_rect(*q0 + gap / 2, *x0 + gap / 2, q1 - q0 - gap, x1 - x0 - gap, bg);
-                } else {
-                    self.canvas.fill_rect(*x0 + gap / 2, y, x1 - x0 - gap, theme.inner_h, bg);
+                } else if let Some((_, main, _, w)) = cells.iter().find(|c| c.0 == d.widget) {
+                    self.canvas.fill_rect(*main, y, *w, theme.inner_h, bg);
                 }
             }
             let slot = self.drop_slot(d.cur_x, d.cur_y);
@@ -1002,12 +1089,15 @@ impl App {
                 } else {
                     RECT { left: *p0, top: *q0, right: *p1, bottom: *q1 }
                 };
-                let text = match self.widgets.get(*i).and_then(|w| w.source()) {
-                    None => kind.title(),
+                let widget = self.widgets.get(*i);
+                let bits = self.cfg.net_unit == "bits";
+                let text = match widget.and_then(|w| w.source()) {
+                    None => widget.and_then(|w| w.tip(&self.metrics, bits)).unwrap_or_else(|| kind.title()),
                     Some(key) => {
                         let name = self.cfg.remotes.get(key).map(|r| r.name.clone()).filter(|n| !n.is_empty()).unwrap_or_else(|| key.to_string());
                         let stale = self.remotes.agents.get(key).map_or(true, |a| a.stale);
-                        let mut s = format!("{name}: {}", kind.title());
+                        let values = self.remotes.agents.get(key).and_then(|a| widget.and_then(|w| w.tip(&a.data, bits)));
+                        let mut s = format!("{name}: {}", values.unwrap_or_else(|| kind.title()));
                         if stale {
                             s.push_str(&format!(" \u{00B7} {}", t("remote.offline")));
                         }
@@ -1757,12 +1847,18 @@ const MENU_LABELS: usize = 200;
 const MENU_AUTOSTART: usize = 202;
 const MENU_GROUP_PE: usize = 203;
 const MENU_SPLIT_PE: usize = 204;
+const MENU_METRIC_NAMES: usize = 205;
+/// strip layout: MENU_LAYOUT_BASE + index in LAYOUTS
+const MENU_LAYOUT_BASE: usize = 206;
+const MENU_LABEL_PC: usize = 209;
 /// vertical taskbar only: stretch one chart widget (+ CATALOG index)
 const MENU_STRETCH_BASE: usize = 560;
 /// per-module move: MENU_MOVE_BASE + module_index * 2 + (0 = left, 1 = right)
 const MENU_MOVE_BASE: usize = 520;
 const MENU_POS_RIGHT: usize = 210;
 const MENU_POS_LEFT: usize = 211;
+/// gap between machines: MENU_GAP_BASE + index in GROUP_GAPS
+const MENU_GAP_BASE: usize = 212;
 const MENU_THEME_AUTO: usize = 220;
 const MENU_THEME_DARK: usize = 221;
 const MENU_THEME_LIGHT: usize = 222;
@@ -1828,8 +1924,18 @@ const RM_EDIT_TOKEN: usize = 8;
 const RM_BATTERY_VIEW: usize = 160;
 /// + CATALOG index: stretch that chart of the machine (vertical taskbar)
 const RM_STRETCH: usize = 170;
+/// the machine's layout: +0 follows the global one, then 1 + index in LAYOUTS
+const RM_LAYOUT: usize = 190;
+const _: () = assert!(RM_STRETCH + widgets::CATALOG.len() <= RM_LAYOUT && RM_LAYOUT + LAYOUTS.len() < MENU_REMOTE_STRIDE);
 const TOP_COUNTS: &[u32] = &[5, 8, 10, 15, 20];
-const CHART_WIDTHS: &[(u32, &str)] = &[(34, "menu.small"), (48, "menu.medium"), (64, "menu.large"), (96, "menu.extra_large")];
+/// (config name, i18n key) of the strip layouts
+const LAYOUTS: &[(&str, &str)] = &[("classic", "menu.layout_classic"), ("grouped", "menu.layout_grouped"), ("framed", "menu.layout_framed")];
+const _: () = assert!(MENU_LAYOUT_BASE + LAYOUTS.len() <= MENU_LABEL_PC);
+/// gap between the widgets of one machine in the grouped layout
+const GROUPED_GAP_DIP: f32 = 3.0;
+/// (DIP, i18n key) for the Gap between machines menu
+const GROUP_GAPS: &[(u32, &str)] = &[(8, "menu.small"), (12, "menu.medium"), (18, "menu.large")];
+const CHART_WIDTHS: &[(u32, &str)] = &[(24, "menu.extra_small"), (34, "menu.small"), (48, "menu.medium"), (64, "menu.large"), (96, "menu.extra_large")];
 const FONT_SIZES: &[(f32, &str)] = &[(0.85, "menu.small"), (1.0, "menu.normal"), (1.15, "menu.large"), (1.3, "menu.extra_large")];
 /// colour submenu entries before the palette
 const COLOR_MODES: &[(&str, &str)] = &[("accent", "menu.accent"), ("utilization", "menu.by_utilisation"), ("mono", "menu.monochrome")];
@@ -1947,6 +2053,12 @@ unsafe fn remote_menu(cfg: &Config, entries: &[RemoteEntry], dpi: u32, vertical:
                     }
                     let _ = AppendMenuW(sub, MF_SEPARATOR, 0, PCWSTR::null());
                     menu_item(sub, base + RM_LABELS, &t("menu.labels"), rc.map_or(true, |r| r.labels));
+                    let ls = CreatePopupMenu().ok()?;
+                    let current = rc.map_or("", |r| r.layout.as_str());
+                    for (i, (name, title)) in [("", "menu.layout_follow")].iter().chain(LAYOUTS).enumerate() {
+                        menu_item(ls, base + RM_LAYOUT + i, &t(title), current == *name);
+                    }
+                    menu_submenu_ex(sub, ls, &t("menu.layout"), !vertical);
                     menu_item(sub, base + RM_EDIT_LABEL, &t("menu.edit_label"), false);
                     menu_item(sub, base + RM_EDIT_TOKEN, &t("menu.edit_token"), false);
                     menu_item(sub, base + RM_LEFT, &t("menu.move_left"), false);
@@ -2089,6 +2201,21 @@ unsafe fn build_menu(st: &MenuState) -> Option<HMENU> {
         // appearance and behaviour in one submenu
         let settings = CreatePopupMenu().ok()?;
         menu_item(settings, MENU_LABELS, &t("menu.labels"), cfg.labels);
+        menu_item(settings, MENU_METRIC_NAMES, &t("menu.metric_names"), cfg.metric_names);
+
+        let layout = CreatePopupMenu().ok()?;
+        let current = LAYOUTS.iter().find(|l| l.0 == cfg.strip_layout).map_or("classic", |l| l.0);
+        for (i, (name, title)) in LAYOUTS.iter().enumerate() {
+            menu_item(layout, MENU_LAYOUT_BASE + i, &t(title), current == *name);
+        }
+        let _ = AppendMenuW(layout, MF_SEPARATOR, 0, PCWSTR::null());
+        menu_item(layout, MENU_LABEL_PC, &t("menu.label_this_pc"), false);
+        let gaps = CreatePopupMenu().ok()?;
+        for (i, (g, title)) in GROUP_GAPS.iter().enumerate() {
+            menu_item(gaps, MENU_GAP_BASE + i, &t(title), cfg.group_gap == *g);
+        }
+        menu_submenu(layout, gaps, &t("menu.group_gap"));
+        menu_submenu_ex(settings, layout, &t("menu.layout"), !vertical);
 
         let accent = CreatePopupMenu().ok()?;
         for (i, (name, title, c)) in widgets::PALETTE.iter().enumerate() {
@@ -2333,7 +2460,7 @@ fn menu_state(fresh: bool) -> Option<MenuState> {
 fn menu_sticky(id: u32) -> bool {
     let id = id as usize;
     match id {
-        MENU_EXIT | MENU_CONFIG | MENU_RELOAD | MENU_TASKMGR | MENU_ABOUT | MENU_CHECK_UPDATE | MENU_GET_UPDATE | MENU_REMOTE_ADD | MENU_REMOTE_INSTALL => false,
+        MENU_EXIT | MENU_CONFIG | MENU_RELOAD | MENU_TASKMGR | MENU_ABOUT | MENU_CHECK_UPDATE | MENU_GET_UPDATE | MENU_REMOTE_ADD | MENU_REMOTE_INSTALL | MENU_LABEL_PC => false,
         // the Display entries (not the whole range up to the remote machines: the style menu
         // at MENU_STYLE_BASE stays open like the other settings)
         c if (MENU_DISPLAY_BASE..MENU_DISPLAY_BASE + 100).contains(&c) => false,
@@ -2385,8 +2512,9 @@ fn menu_command(cmd: u32) {
         // the dialogs run their own message loop: outside `with_app`, so the strip keeps ticking
         MENU_REMOTE_ADD => add_remote_by_address(),
         MENU_REMOTE_INSTALL => open_url(AGENT_DOCS_URL),
+        MENU_LABEL_PC => edit_label(None),
         c if c >= MENU_REMOTE_BASE && (c - MENU_REMOTE_BASE) % MENU_REMOTE_STRIDE == RM_EDIT_LABEL => {
-            edit_remote_label((c - MENU_REMOTE_BASE) / MENU_REMOTE_STRIDE);
+            edit_label(Some((c - MENU_REMOTE_BASE) / MENU_REMOTE_STRIDE));
         }
         c if c >= MENU_REMOTE_BASE && (c - MENU_REMOTE_BASE) % MENU_REMOTE_STRIDE == RM_EDIT_TOKEN => {
             remote_token((c - MENU_REMOTE_BASE) / MENU_REMOTE_STRIDE);
@@ -2521,60 +2649,92 @@ fn remote_token(entry: usize) {
     });
 }
 
-/// Ask for a new label for the machine in entry `entry` of the Remote submenu; an empty answer
-/// brings back the default one.
-fn edit_remote_label(entry: usize) {
+/// Ask for a new label for this PC (`None`) or the machine in entry `entry` of the Remote
+/// submenu; an empty answer brings back the default one.
+fn edit_label(entry: Option<usize>) {
     // the dialog's own background: the preview draws on it with matching colours
     let window = unsafe { windows::Win32::Graphics::Gdi::GetSysColor(windows::Win32::Graphics::Gdi::COLOR_WINDOW) };
     let bg = Color::rgb((window & 0xFF) as u8, ((window >> 8) & 0xFF) as u8, ((window >> 16) & 0xFF) as u8);
     let light = bg.r as u32 + bg.g as u32 + bg.b as u32 > 3 * 128;
-    // the machine, its label, whether labels show, and the strip's theme for this machine
-    let Some((key, name, current, shown, theme, dpi, above)) = with_app(|app| {
+    // the machine's key (`None` = this PC), name, label, whether labels show, grouped and framed preview and
+    // the strip's theme for it
+    let Some((key, name, current, shown, grouped, framed, theme, dpi, above)) = with_app(|app| {
         app.popup.hide("label");
+        let (dpi, above) = dialog_anchor(app);
+        let vertical = app.taskbar.as_ref().map_or(false, |t| t.vertical());
+        let Some(entry) = entry else {
+            let current = local_label(&app.cfg);
+            let framed = !vertical && layout_of(&app.cfg, None) == "framed";
+            return Some((None, std::env::var("COMPUTERNAME").unwrap_or_default(), current, None, true, framed, app.theme_for(light), dpi, above));
+        };
         let key = app.menu_remote.get(entry)?.key.clone()?;
         let rc = app.cfg.remotes.get(&key)?;
         let current = if rc.label.is_empty() { default_label(&rc.name) } else { rc.label.clone() };
         let theme = remote_theme(&app.cfg, &app.theme_for(light), &key);
-        let (dpi, above) = dialog_anchor(app);
-        Some((key, rc.name.clone(), current, rc.labels, theme, dpi, above))
+        let layout = if vertical { "classic" } else { layout_of(&app.cfg, Some(&key)) };
+        let (grouped, framed) = (grouped_like(layout), layout == "framed");
+        Some((Some(key), rc.name.clone(), current, Some(rc.labels), grouped, framed, theme, dpi, above))
     })
     .flatten() else {
         return;
     };
-    let fallback = default_label(&name);
+    let fallback = if key.is_none() { local_label(&Config::default()) } else { default_label(&name) };
     // CPU, memory and GPU charts as on the strip with the label typed, fed with made-up data
     // that drifts calmly
     let mut sim = PreviewSim::new();
+    // drawn like the strip, on a transparent canvas, then laid over the dialog's background
+    let mut strip = Canvas::new();
     let preview: input::PreviewFn = Box::new(move |c: &mut Canvas, w: i32, h: i32, text: &str, show: bool, advance: bool| {
         if advance {
             sim.step();
         }
-        c.resize(w.max(1), h.max(1));
-        c.clear();
-        c.fill_rect(0, 0, w, h, bg);
+        strip.resize(w.max(1), h.max(1));
+        strip.clear();
         let mut t = theme.clone();
         let text = text.trim();
         t.label = Some(if text.is_empty() { fallback.clone() } else { text.chars().take(LABEL_MAX).collect() });
-        t.labels = show;
+        t.labels = show || shown.is_none();
         let charts = [widgets::Line(Kind::Cpu), widgets::Line(Kind::Mem), widgets::Line(Kind::Gpu)];
-        let gap = t.s(6.0);
-        let total: i32 = charts.iter().map(|wd| wd.width(c, &t, &sim.data)).sum::<i32>() + gap * (charts.len() as i32 - 1);
+        let lead = if grouped { widgets::label_width(&t) } else { 0 };
+        let wt = ungroup(&t, grouped, framed, charts[0].tagged(&t, &sim.data));
+        let gap = if framed { if wt.labels { t.s(1.0) } else { -1 } } else { t.s(if grouped { GROUPED_GAP_DIP } else { 6.0 }) };
+        let total: i32 = lead + charts.iter().map(|wd| wd.width(&mut strip, &wt, &sim.data)).sum::<i32>() + gap * (charts.len() as i32 - 1);
         let mut x = ((w - total) / 2).max(0);
-        for wd in &charts {
-            wd.draw(c, x, (h - t.inner_h) / 2, &t, &sim.data);
-            x += wd.width(c, &t, &sim.data) + gap;
+        if grouped {
+            widgets::draw_label(&mut strip, x, (h - t.inner_h) / 2, &t, &t.label(Kind::Cpu));
+            x += lead;
         }
+        let left = x - if framed && wt.labels { t.s(1.0) } else { 0 };
+        for (i, wd) in charts.iter().enumerate() {
+            if framed && i > 0 {
+                strip.fill_rect(x - gap - 1, (h - t.inner_h) / 2 + 1, 1, t.inner_h - 2, t.stroke());
+            }
+            wd.draw(&mut strip, x, (h - t.inner_h) / 2, &wt, &sim.data);
+            x += wd.width(&mut strip, &wt, &sim.data) + gap;
+        }
+        if framed {
+            strip.stroke_round_rect(left, (h - t.inner_h) / 2, x - gap - left, t.inner_h, t.stroke());
+        }
+        c.resize(w.max(1), h.max(1));
+        c.clear();
+        c.fill_rect(0, 0, w, h, bg);
+        c.blit_rect(&strip, 0, 0, w, h, 0, 0);
     });
     let caption = tf("dialog.label_title", &[("name", &name)]);
-    let extras = input::Extras { check: Some((t("menu.labels"), shown)), preview: Some(preview) };
+    let extras = input::Extras { check: shown.map(|on| (t("menu.labels"), on)), preview: Some(preview) };
     let Some((text, show)) = input::prompt_ex(&caption, &t("dialog.label_prompt"), &current, LABEL_MAX, dpi, above, &t("dialog.ok"), &t("dialog.cancel"), extras) else {
         return;
     };
     with_app(|app| {
-        if let Some(rc) = app.cfg.remotes.get_mut(&key) {
-            let text = text.trim();
-            rc.label = if text.is_empty() { default_label(&rc.name) } else { text.chars().take(LABEL_MAX).collect() };
-            rc.labels = show;
+        let text = text.trim();
+        match key {
+            None => app.cfg.pc_label = text.chars().take(LABEL_MAX).collect(),
+            Some(key) => {
+                if let Some(rc) = app.cfg.remotes.get_mut(&key) {
+                    rc.label = if text.is_empty() { default_label(&rc.name) } else { text.chars().take(LABEL_MAX).collect() };
+                    rc.labels = show;
+                }
+            }
         }
         app.cfg.save();
         app.render();
@@ -3119,6 +3279,13 @@ impl App {
                     rc.labels = !rc.labels;
                 }
             }
+            (Some(key), v) if (RM_LAYOUT..=RM_LAYOUT + LAYOUTS.len()).contains(&v) => {
+                let was = grouped_like(layout_of(&self.cfg, Some(&key)));
+                if let Some(rc) = self.cfg.remotes.get_mut(&key) {
+                    rc.layout = if v == RM_LAYOUT { String::new() } else { LAYOUTS[v - RM_LAYOUT - 1].0.into() };
+                }
+                self.cfg.metric_names |= !was && grouped_like(layout_of(&self.cfg, Some(&key)));
+            }
             (Some(key), RM_SPLIT_PE) => {
                 if let Some(rc) = self.cfg.remotes.get_mut(&key) {
                     rc.split_pe = !rc.split_pe;
@@ -3172,6 +3339,13 @@ impl App {
         let mut interval_changed = false;
         match cmd {
             MENU_LABELS => self.cfg.labels = !self.cfg.labels,
+            MENU_METRIC_NAMES => self.cfg.metric_names = !self.cfg.metric_names,
+            c if (MENU_LAYOUT_BASE..MENU_LAYOUT_BASE + LAYOUTS.len()).contains(&c) => {
+                let new = LAYOUTS[c - MENU_LAYOUT_BASE].0;
+                self.cfg.metric_names |= grouped_like(new) && !grouped_like(&self.cfg.strip_layout);
+                self.cfg.strip_layout = new.into();
+            }
+            c if (MENU_GAP_BASE..MENU_GAP_BASE + GROUP_GAPS.len()).contains(&c) => self.cfg.group_gap = GROUP_GAPS[c - MENU_GAP_BASE].0,
             c if (MENU_STRETCH_BASE..MENU_STRETCH_BASE + widgets::CATALOG.len()).contains(&c) => {
                 toggle(&mut self.cfg.stretched, widgets::CATALOG[c - MENU_STRETCH_BASE].1.to_string());
             }

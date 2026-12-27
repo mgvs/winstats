@@ -1,7 +1,7 @@
-//! Taskbar widgets: BarChart, LineChart, Mini, Speed, DualChart, Battery.
+//! Taskbar widgets: BarChart, LineChart, Mini, Speed, DualChart, Overlay, Battery.
 //! Every widget draws into a horizontal strip of height `Theme::inner_h`.
 
-use crate::canvas::{Canvas, Color, FontSpec, FW_NORMAL, FW_SEMIBOLD, usage_color, GREEN, RED, YELLOW};
+use crate::canvas::{Canvas, Color, FontSpec, FW_NORMAL, FW_SEMIBOLD, usage_color, GREEN, ORANGE, RED, WHITE, YELLOW};
 use crate::metrics::MetricsData;
 use crate::util::{format_bytes_rate, format_net_rate, format_size};
 
@@ -39,6 +39,9 @@ pub struct Theme {
     pub scale: f32,
     pub inner_h: i32,
     pub labels: bool,
+    pub tags: bool,
+    /// boxed widgets' own outline is invisible: the strip draws one around the whole run
+    pub frame: bool,
     /// multiplier for widget text (Font size menu)
     pub font_scale: f32,
     /// draw a gap + divider between P and E cores
@@ -73,6 +76,9 @@ pub struct Theme {
 impl Theme {
     /// Box outlines around bars and charts.
     pub fn stroke(&self) -> Color {
+        if self.frame {
+            return self.dim.alpha(0.0);
+        }
         self.outline.unwrap_or(self.dim.alpha(0.7))
     }
     /// Labels next to and above the values.
@@ -98,6 +104,11 @@ impl Theme {
             Some(l) if !l.is_empty() => l.chars().take(LABEL_MAX).collect::<String>().to_uppercase(),
             _ => short_label(k).to_string(),
         }
+    }
+
+    /// True for the all-grey theme of a remote machine that has stopped answering.
+    fn stale(&self) -> bool {
+        self.text == self.dim.alpha(0.6)
     }
 
     pub fn mode(&self, k: Kind) -> ColorMode {
@@ -206,6 +217,7 @@ pub const CATALOG: &[(Kind, &str, &str)] = &[
     (Kind::Cpu, "cpu_bars", "widget.bar_chart"),
     (Kind::Cpu, "cpu_line", "widget.line_chart"),
     (Kind::Cpu, "cpu_mini", "widget.mini"),
+    (Kind::Cpu, "load_chart", "widget.load_chart"),
     (Kind::Gpu, "gpu", "widget.mini"),
     (Kind::Gpu, "gpu_line", "widget.line_chart"),
     (Kind::Npu, "npu", "widget.mini"),
@@ -217,6 +229,7 @@ pub const CATALOG: &[(Kind, &str, &str)] = &[
     (Kind::Disk, "disk_chart", "widget.chart"),
     (Kind::Net, "net", "widget.speed"),
     (Kind::Net, "net_chart", "widget.chart"),
+    (Kind::Net, "io_chart", "widget.io_chart"),
     (Kind::Battery, "battery", "widget.battery"),
 ];
 
@@ -353,6 +366,18 @@ pub trait Widget {
     fn kind(&self) -> Kind;
     fn width(&self, c: &mut Canvas, t: &Theme, m: &MetricsData) -> i32;
     fn draw(&self, c: &mut Canvas, x: i32, y: i32, t: &Theme, m: &MetricsData);
+    /// whether this widget draws its own outline box, which the framed layout merges with its neighbours'
+    fn boxed(&self) -> bool {
+        false
+    }
+    /// whether the metric name is drawn inside this widget, which then needs no label column
+    fn tagged(&self, _t: &Theme, _m: &MetricsData) -> bool {
+        false
+    }
+    /// tooltip text in place of the module name; `bits` shows network speeds in bits per second
+    fn tip(&self, _m: &MetricsData, _bits: bool) -> Option<String> {
+        None
+    }
     /// remote machine key this widget shows; None for the local machine
     fn source(&self) -> Option<&str> {
         None
@@ -374,6 +399,15 @@ impl Widget for Remote {
     }
     fn draw(&self, c: &mut Canvas, x: i32, y: i32, t: &Theme, m: &MetricsData) {
         self.inner.draw(c, x, y, t, m)
+    }
+    fn boxed(&self) -> bool {
+        self.inner.boxed()
+    }
+    fn tagged(&self, t: &Theme, m: &MetricsData) -> bool {
+        self.inner.tagged(t, m)
+    }
+    fn tip(&self, m: &MetricsData, bits: bool) -> Option<String> {
+        self.inner.tip(m, bits)
     }
     fn source(&self) -> Option<&str> {
         Some(&self.key)
@@ -406,6 +440,8 @@ pub fn build(names: &[String]) -> Vec<Box<dyn Widget>> {
             "disk_chart" => out.push(Box::new(DualChart(Kind::Disk))),
             "net" => out.push(Box::new(Speed(Kind::Net))),
             "net_chart" => out.push(Box::new(DualChart(Kind::Net))),
+            "load_chart" => out.push(Box::new(Overlay(Kind::Cpu))),
+            "io_chart" => out.push(Box::new(Overlay(Kind::Net))),
             "battery" => out.push(Box::new(BatteryWidget)),
             other => crate::log!("unknown widget '{other}' in config"),
         }
@@ -424,7 +460,7 @@ pub fn label_width(t: &Theme) -> i32 {
 }
 
 /// Up to `LABEL_MAX` letters stacked vertically in a narrow column.
-fn draw_label(c: &mut Canvas, x: i32, y: i32, t: &Theme, label: &str) {
+pub fn draw_label(c: &mut Canvas, x: i32, y: i32, t: &Theme, label: &str) {
     if !t.labels {
         return;
     }
@@ -438,6 +474,40 @@ fn draw_label(c: &mut Canvas, x: i32, y: i32, t: &Theme, label: &str) {
         let cx = x + (t.s(LABEL_DIP) - w) / 2;
         let cy = y + (slot * i as f32 + (slot - h as f32) / 2.0).round() as i32;
         c.draw_text(&s, cx, cy, f, t.caption());
+    }
+}
+
+/// 5-row pixel glyphs of the metric names: (character, width in dots, rows with the left dot in the highest bit)
+const GLYPHS: &[(char, i32, [u8; 5])] = &[('A', 3, [0b010, 0b101, 0b111, 0b101, 0b101]), ('B', 3, [0b110, 0b101, 0b110, 0b101, 0b110]), ('C', 3, [0b011, 0b100, 0b100, 0b100, 0b011]), ('D', 3, [0b110, 0b101, 0b101, 0b101, 0b110]), ('E', 3, [0b111, 0b100, 0b110, 0b100, 0b111]), ('G', 3, [0b011, 0b100, 0b101, 0b101, 0b011]), ('K', 3, [0b101, 0b101, 0b110, 0b101, 0b101]), ('M', 5, [0b10001, 0b11011, 0b10101, 0b10001, 0b10001]), ('N', 4, [0b1001, 0b1101, 0b1011, 0b1001, 0b1001]), ('P', 3, [0b110, 0b101, 0b110, 0b100, 0b100]), ('R', 3, [0b110, 0b101, 0b110, 0b101, 0b101]), ('S', 3, [0b011, 0b100, 0b010, 0b001, 0b110]), ('T', 3, [0b111, 0b010, 0b010, 0b010, 0b010]), ('U', 3, [0b101, 0b101, 0b101, 0b101, 0b111])];
+
+fn glyphs(s: &str) -> impl Iterator<Item = &'static (char, i32, [u8; 5])> + '_ {
+    s.chars().filter_map(|ch| GLYPHS.iter().find(|g| g.0 == ch))
+}
+
+fn tag_dot(t: &Theme) -> i32 {
+    (t.scale.round() as i32).max(1)
+}
+
+fn tag_fits(t: &Theme, s: &str, box_w: i32) -> bool {
+    t.tags && (glyphs(s).map(|g| g.1 + 1).sum::<i32>() + 3) * tag_dot(t) <= box_w
+}
+
+/// Text in pixel glyphs on a cleared patch at the top-left of a chart box, left out when the box is too narrow; one colour per glyph, the last repeating, the caption colour when none are given.
+fn draw_tag(c: &mut Canvas, x: i32, y: i32, box_w: i32, t: &Theme, s: &str, colors: &[Color]) {
+    if !tag_fits(t, s, box_w) {
+        return;
+    }
+    let px = tag_dot(t);
+    c.clear_rect(x + px, y + px, (glyphs(s).map(|g| g.1 + 1).sum::<i32>() + 1) * px, 7 * px);
+    let mut gx = x + 2 * px;
+    for (i, &(_, w, rows)) in glyphs(s).enumerate() {
+        let color = colors.get(i).or_else(|| colors.last()).copied().unwrap_or_else(|| t.caption());
+        for (row, bits) in rows.iter().enumerate() {
+            for col in (0..w).filter(|col| bits & (1 << (w - 1 - col)) != 0) {
+                c.fill_rect(gx + col * px, y + (2 + row as i32) * px, px, px, color);
+            }
+        }
+        gx += (w + 1) * px;
     }
 }
 
@@ -493,17 +563,27 @@ fn bar_geometry(t: &Theme, n: usize) -> (i32, i32, i32) {
 }
 
 
+fn bars_box_width(t: &Theme, m: &MetricsData) -> i32 {
+    let n = m.cpu_cores.len().max(1);
+    let (bw, gap, pad) = bar_geometry(t, n);
+    // each P|E boundary adds: extra space, 1px divider, extra space, plus a normal gap after it
+    let extra = t.s(2.0);
+    let breaks = if t.split_pe { m.cpu_breaks().iter().filter(|b| **b).count() as i32 } else { 0 };
+    pad * 2 + n as i32 * bw + (n as i32 - 1) * gap + breaks * (2 * extra + 1 + gap) + 2
+}
+
 impl Widget for CpuBars {
     fn kind(&self) -> Kind {
         Kind::Cpu
     }
+    fn boxed(&self) -> bool {
+        true
+    }
+    fn tagged(&self, t: &Theme, m: &MetricsData) -> bool {
+        tag_fits(t, short_label(Kind::Cpu), bars_box_width(t, m))
+    }
     fn width(&self, _c: &mut Canvas, t: &Theme, m: &MetricsData) -> i32 {
-        let n = m.cpu_cores.len().max(1);
-        let (bw, gap, pad) = bar_geometry(t, n);
-        // each P|E boundary adds: extra space, 1px divider, extra space, plus a normal gap after it
-        let extra = t.s(2.0);
-        let breaks = if t.split_pe { m.cpu_breaks().iter().filter(|b| **b).count() as i32 } else { 0 };
-        label_width(t) + pad * 2 + n as i32 * bw + (n as i32 - 1) * gap + breaks * (2 * extra + 1 + gap) + 2
+        label_width(t) + bars_box_width(t, m)
     }
 
     fn draw(&self, c: &mut Canvas, x: i32, y: i32, t: &Theme, m: &MetricsData) {
@@ -511,7 +591,7 @@ impl Widget for CpuBars {
         let x = x + label_width(t);
         let n = m.cpu_cores.len().max(1);
         let (bw, gap, pad) = bar_geometry(t, n);
-        let box_w = self.width(c, t, m) - label_width(t);
+        let box_w = bars_box_width(t, m);
         c.stroke_round_rect(x, y, box_w, t.inner_h, t.stroke());
         let bottom = y + t.inner_h - 1 - pad;
         let max_h = (t.inner_h - 2 - pad * 2) as f32;
@@ -535,6 +615,7 @@ impl Widget for CpuBars {
             c.fill_bar(bx, bottom, bw, (v * max_h).max(1.0), col);
             bx += bw + gap;
         }
+        draw_tag(c, x, y, box_w, t, short_label(Kind::Cpu), &[]);
     }
 }
 
@@ -545,6 +626,12 @@ pub struct Line(pub Kind);
 impl Widget for Line {
     fn kind(&self) -> Kind {
         self.0
+    }
+    fn boxed(&self) -> bool {
+        true
+    }
+    fn tagged(&self, t: &Theme, _m: &MetricsData) -> bool {
+        tag_fits(t, short_label(self.0), t.s(t.chart_w))
     }
     fn width(&self, _c: &mut Canvas, t: &Theme, _m: &MetricsData) -> i32 {
         label_width(t) + t.s(t.chart_w)
@@ -558,6 +645,7 @@ impl Widget for Line {
         let vals = history(self.0, m);
         let col = t.chart_color(self.0, vals.last().cloned().unwrap_or(0.0));
         c.line_chart(x + 1, y + 1, w - 2, t.inner_h - 2, &vals, col, col.alpha(0.35));
+        draw_tag(c, x, y, w, t, short_label(self.0), &[]);
     }
 }
 
@@ -661,7 +749,7 @@ mod speed_order_tests {
     fn theme(mode: ColorMode) -> Theme {
         Theme {
             text: WHITE, dim: Color::rgb(128, 128, 128), accent: BLUE, outline: None,
-            light: false, scale: 1.0, inner_h: 24, labels: true, font_scale: 1.0,
+            light: false, scale: 1.0, inner_h: 24, labels: true, tags: false, frame: false, font_scale: 1.0,
             split_pe: true, chart_w: 34.0, bar_w: 3.0, modes: [mode; MODULE_COUNT], label: None,
             net_rx: true, net_tx: true, net_bits: false, net_upload_first: false, temp_f: false, animate: false, battery_hours: 6, style: crate::style::Style::Windows,
             battery_view: BatteryView::Horizontal,
@@ -691,6 +779,16 @@ mod speed_order_tests {
             assert_eq!(pair_now(Kind::Net, &m, &t), [(8192.0, down), (4096.0, up)]);
             t.net_upload_first = true;
             assert_eq!(pair_now(Kind::Net, &m, &t), [(4096.0, up), (8192.0, down)]);
+        }
+    }
+
+    #[test]
+    fn every_metric_name_has_glyphs() {
+        for k in [Kind::Cpu, Kind::Gpu, Kind::Npu, Kind::Mem, Kind::Disk, Kind::Net, Kind::Battery] {
+            assert_eq!(glyphs(short_label(k)).count(), short_label(k).len());
+        }
+        for s in ["CMG", "NUD"] {
+            assert_eq!(glyphs(s).count(), s.len());
         }
     }
 
@@ -790,6 +888,12 @@ impl Widget for DualChart {
     fn kind(&self) -> Kind {
         self.0
     }
+    fn boxed(&self) -> bool {
+        true
+    }
+    fn tagged(&self, t: &Theme, _m: &MetricsData) -> bool {
+        tag_fits(t, short_label(self.0), t.s(t.chart_w))
+    }
     fn width(&self, _c: &mut Canvas, t: &Theme, _m: &MetricsData) -> i32 {
         label_width(t) + t.s(t.chart_w)
     }
@@ -805,6 +909,83 @@ impl Widget for DualChart {
         let nb: Vec<f32> = b.iter().map(|v| v / max).collect();
         c.line_chart(x + 1, y + 1, w - 2, t.inner_h - 2, &na, ca, ca.alpha(0.35));
         c.line_chart(x + 1, y + 1, w - 2, t.inner_h - 2, &nb, cb, cb.alpha(0.35));
+        draw_tag(c, x, y, w, t, short_label(self.0), &[]);
+    }
+}
+
+// ---------------------------------------------------------------- overlay chart (load / network and disk)
+
+/// Several metrics as lines in one chart: CPU, RAM and GPU load (Cpu) or download, upload and disk activity (Net).
+pub struct Overlay(pub Kind);
+
+impl Overlay {
+    /// One letter per line, in the order of `colors` and `series`; a machine without a GPU has no G.
+    fn letters(&self, m: &MetricsData) -> &'static str {
+        match (self.0, m.gpu) {
+            (Kind::Cpu, Some(_)) => "CMG",
+            (Kind::Cpu, None) => "CM",
+            _ => "NUD",
+        }
+    }
+
+    /// Fixed colours whatever the colour modes, so the lines stay apart.
+    fn colors(&self, t: &Theme) -> [Color; 3] {
+        if t.stale() {
+            return [t.text; 3];
+        }
+        let c = if self.0 == Kind::Cpu { [GREEN, WHITE, ORANGE] } else { [DOWN, UP, READ] };
+        c.map(|c| readable(c, t.light))
+    }
+
+    /// Histories in 0..1: load as it is, each I/O series against its own recent maximum.
+    fn series(&self, m: &MetricsData, t: &Theme) -> Vec<Vec<f32>> {
+        if self.0 == Kind::Cpu {
+            return [Kind::Cpu, Kind::Mem, Kind::Gpu].iter().take(self.letters(m).len()).map(|k| history(*k, m)).collect();
+        }
+        let (rx, tx, _, _, net_floor) = pair_history(Kind::Net, m, t);
+        let (read, write, _, _, disk_floor) = pair_history(Kind::Disk, m, t);
+        let disk = read.iter().zip(&write).map(|(r, w)| r + w).collect();
+        [(rx, net_floor), (tx, net_floor), (disk, disk_floor)].into_iter().map(|(v, floor): (Vec<f32>, f32)| {
+            let max = v.iter().cloned().fold(floor, f32::max);
+            v.iter().map(|v| v / max).collect()
+        }).collect()
+    }
+}
+
+impl Widget for Overlay {
+    fn kind(&self) -> Kind {
+        self.0
+    }
+    fn boxed(&self) -> bool {
+        true
+    }
+    fn tagged(&self, t: &Theme, m: &MetricsData) -> bool {
+        tag_fits(t, self.letters(m), t.s(t.chart_w))
+    }
+    fn tip(&self, m: &MetricsData, bits: bool) -> Option<String> {
+        let parts = if self.0 == Kind::Cpu {
+            [Kind::Cpu, Kind::Mem, Kind::Gpu].iter().filter_map(|k| value(*k, m).map(|v| format!("{} {}", short_label(*k), pct_text(Some(v))))).collect()
+        } else {
+            let t = crate::i18n::t;
+            vec![format!("{} {}", t("popup.download"), format_net_rate(m.net_rx, bits)), format!("{} {}", t("popup.upload"), format_net_rate(m.net_tx, bits)), format!("{} {}", t("popup.disk"), format_bytes_rate(m.disk_read + m.disk_write))]
+        };
+        Some(parts.join(" \u{00B7} "))
+    }
+    fn width(&self, _c: &mut Canvas, t: &Theme, _m: &MetricsData) -> i32 {
+        label_width(t) + t.s(t.chart_w)
+    }
+
+    fn draw(&self, c: &mut Canvas, x: i32, y: i32, t: &Theme, m: &MetricsData) {
+        let label = if t.label.as_deref().map_or(true, str::is_empty) { if self.0 == Kind::Cpu { "SYS" } else { "IO" }.to_string() } else { t.label(self.0) };
+        draw_label(c, x, y, t, &label);
+        let x = x + label_width(t);
+        let w = t.s(t.chart_w);
+        c.stroke_round_rect(x, y, w, t.inner_h, t.stroke());
+        let colors = self.colors(t);
+        for (vals, col) in self.series(m, t).iter().zip(colors).rev() {
+            c.line_chart(x + 1, y + 1, w - 2, t.inner_h - 2, vals, col, col.alpha(0.0));
+        }
+        draw_tag(c, x, y, w, t, self.letters(m), &colors);
     }
 }
 

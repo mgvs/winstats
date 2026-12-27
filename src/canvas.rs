@@ -145,6 +145,15 @@ impl Canvas {
         }
     }
 
+    /// Back to the strip's transparent, still clickable background.
+    pub fn clear_rect(&mut self, x: i32, y: i32, w: i32, h: i32) {
+        for yy in y.max(0)..(y + h).min(self.h) {
+            for xx in x.max(0)..(x + w).min(self.w) {
+                self.px[(yy * self.w + xx) as usize] = 1 << 24;
+            }
+        }
+    }
+
     /// Fill a bar growing up from `bottom` (exclusive) with fractional height:
     /// the top-most partial pixel row gets partial coverage.
     pub fn fill_bar(&mut self, x: i32, bottom: i32, w: i32, h: f32, c: Color) {
