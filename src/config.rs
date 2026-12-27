@@ -19,6 +19,14 @@ pub struct Config {
     pub update_ms: u32,
     /// Draw a 3-letter vertical label next to chart widgets.
     pub labels: bool,
+    /// Strip layout: "classic" (a label per chart) or "grouped" (a label per machine).
+    pub strip_layout: String,
+    /// Draw the metric name in the top-left corner of charts and CPU bars.
+    pub metric_names: bool,
+    /// This PC's label in the grouped layout; empty = from the computer name.
+    pub pc_label: String,
+    /// Gap between machines in the grouped layout, in DIP.
+    pub group_gap: u32,
     /// Colour cpu bars by utilisation (green/yellow/red) instead of a single accent colour.
     pub utilization_colors: bool,
     /// Drive letter for the disk widget free-space readout.
@@ -148,6 +156,10 @@ impl Default for Config {
             ],
             update_ms: 1000,
             labels: true,
+            strip_layout: "classic".into(),
+            metric_names: false,
+            pc_label: String::new(),
+            group_gap: 12,
             utilization_colors: false,
             disk: "C:".into(),
             accent: "blue".into(),
@@ -221,8 +233,10 @@ pub struct RemoteCfg {
     pub colors: BTreeMap<String, String>,
     pub net_disabled: Vec<String>,
     pub disks_disabled: Vec<String>,
-    /// vertical label next to this machine's widgets on / off (the global `labels` still rules)
+    /// vertical label next to this machine's widgets on / off (the global `labels` covers this PC only)
     pub labels: bool,
+    /// this machine's strip layout: "classic", "grouped" or "" = follow `strip_layout`
+    pub layout: String,
     /// divider between P and E cores (and clusters) in this machine's bar chart
     pub split_pe: bool,
     /// P-cores first, then E-cores, instead of the hardware order the agent reports
@@ -248,6 +262,7 @@ impl Default for RemoteCfg {
             net_disabled: Vec::new(),
             disks_disabled: Vec::new(),
             labels: true,
+            layout: String::new(),
             split_pe: true,
             group_pe: false,
             popup_rows: Vec::new(),
@@ -340,6 +355,15 @@ mod tests {
         let cfg: Config = toml::from_str("update_ms = 2000").unwrap();
         assert!(cfg.animations);
         assert_eq!(cfg.battery_history_hours, 6);
+    }
+
+    #[test]
+    fn old_configs_default_to_classic() {
+        let cfg: Config = toml::from_str("update_ms = 2000\nwidgets = [\"cpu_line\", \"node1/mem\"]").unwrap();
+        assert_eq!(cfg.strip_layout, "classic");
+        assert!(!cfg.metric_names);
+        assert_eq!(cfg.pc_label, "");
+        assert_eq!(cfg.group_gap, 12);
     }
 
     #[test]
