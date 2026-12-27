@@ -452,29 +452,31 @@ pub fn draw_label(c: &mut Canvas, x: i32, y: i32, t: &Theme, label: &str) {
 /// 5-row pixel glyphs of the metric names: (character, width in dots, rows with the left dot in the highest bit)
 const GLYPHS: &[(char, i32, [u8; 5])] = &[('A', 3, [0b010, 0b101, 0b111, 0b101, 0b101]), ('B', 3, [0b110, 0b101, 0b110, 0b101, 0b110]), ('C', 3, [0b011, 0b100, 0b100, 0b100, 0b011]), ('D', 3, [0b110, 0b101, 0b101, 0b101, 0b110]), ('E', 3, [0b111, 0b100, 0b110, 0b100, 0b111]), ('G', 3, [0b011, 0b100, 0b101, 0b101, 0b011]), ('K', 3, [0b101, 0b101, 0b110, 0b101, 0b101]), ('M', 5, [0b10001, 0b11011, 0b10101, 0b10001, 0b10001]), ('N', 4, [0b1001, 0b1101, 0b1011, 0b1001, 0b1001]), ('P', 3, [0b110, 0b101, 0b110, 0b100, 0b100]), ('R', 3, [0b110, 0b101, 0b110, 0b101, 0b101]), ('S', 3, [0b011, 0b100, 0b010, 0b001, 0b110]), ('T', 3, [0b111, 0b010, 0b010, 0b010, 0b010]), ('U', 3, [0b101, 0b101, 0b101, 0b101, 0b111])];
 
-fn glyphs(k: Kind) -> impl Iterator<Item = &'static (char, i32, [u8; 5])> {
-    short_label(k).chars().filter_map(|ch| GLYPHS.iter().find(|g| g.0 == ch))
+fn glyphs(s: &str) -> impl Iterator<Item = &'static (char, i32, [u8; 5])> + '_ {
+    s.chars().filter_map(|ch| GLYPHS.iter().find(|g| g.0 == ch))
 }
 
 fn tag_dot(t: &Theme) -> i32 {
     (t.scale.round() as i32).max(1)
 }
 
-fn tag_fits(t: &Theme, k: Kind, box_w: i32) -> bool {
-    t.tags && (glyphs(k).map(|g| g.1 + 1).sum::<i32>() + 3) * tag_dot(t) <= box_w
+fn tag_fits(t: &Theme, s: &str, box_w: i32) -> bool {
+    t.tags && (glyphs(s).map(|g| g.1 + 1).sum::<i32>() + 3) * tag_dot(t) <= box_w
 }
 
-/// Metric name in pixel glyphs at the top-left of a chart box, left out when the box is too narrow.
-fn draw_tag(c: &mut Canvas, x: i32, y: i32, box_w: i32, t: &Theme, k: Kind) {
-    if !tag_fits(t, k, box_w) {
+/// Text in pixel glyphs on a cleared patch at the top-left of a chart box, left out when the box is too narrow; one colour per glyph, the last repeating, the caption colour when none are given.
+fn draw_tag(c: &mut Canvas, x: i32, y: i32, box_w: i32, t: &Theme, s: &str, colors: &[Color]) {
+    if !tag_fits(t, s, box_w) {
         return;
     }
     let px = tag_dot(t);
+    c.clear_rect(x + px, y + px, (glyphs(s).map(|g| g.1 + 1).sum::<i32>() + 1) * px, 7 * px);
     let mut gx = x + 2 * px;
-    for &(_, w, rows) in glyphs(k) {
+    for (i, &(_, w, rows)) in glyphs(s).enumerate() {
+        let color = colors.get(i).or_else(|| colors.last()).copied().unwrap_or_else(|| t.caption());
         for (row, bits) in rows.iter().enumerate() {
             for col in (0..w).filter(|col| bits & (1 << (w - 1 - col)) != 0) {
-                c.fill_rect(gx + col * px, y + (2 + row as i32) * px, px, px, t.caption());
+                c.fill_rect(gx + col * px, y + (2 + row as i32) * px, px, px, color);
             }
         }
         gx += (w + 1) * px;
@@ -547,7 +549,7 @@ impl Widget for CpuBars {
         Kind::Cpu
     }
     fn tagged(&self, t: &Theme, m: &MetricsData) -> bool {
-        tag_fits(t, Kind::Cpu, bars_box_width(t, m))
+        tag_fits(t, short_label(Kind::Cpu), bars_box_width(t, m))
     }
     fn width(&self, _c: &mut Canvas, t: &Theme, m: &MetricsData) -> i32 {
         label_width(t) + bars_box_width(t, m)
@@ -582,7 +584,7 @@ impl Widget for CpuBars {
             c.fill_bar(bx, bottom, bw, (v * max_h).max(1.0), col);
             bx += bw + gap;
         }
-        draw_tag(c, x, y, box_w, t, Kind::Cpu);
+        draw_tag(c, x, y, box_w, t, short_label(Kind::Cpu), &[]);
     }
 }
 
@@ -595,7 +597,7 @@ impl Widget for Line {
         self.0
     }
     fn tagged(&self, t: &Theme, _m: &MetricsData) -> bool {
-        tag_fits(t, self.0, t.s(t.chart_w))
+        tag_fits(t, short_label(self.0), t.s(t.chart_w))
     }
     fn width(&self, _c: &mut Canvas, t: &Theme, _m: &MetricsData) -> i32 {
         label_width(t) + t.s(t.chart_w)
@@ -609,7 +611,7 @@ impl Widget for Line {
         let vals = history(self.0, m);
         let col = t.chart_color(self.0, vals.last().cloned().unwrap_or(0.0));
         c.line_chart(x + 1, y + 1, w - 2, t.inner_h - 2, &vals, col, col.alpha(0.35));
-        draw_tag(c, x, y, w, t, self.0);
+        draw_tag(c, x, y, w, t, short_label(self.0), &[]);
     }
 }
 
@@ -749,7 +751,7 @@ mod speed_order_tests {
     #[test]
     fn every_metric_name_has_glyphs() {
         for k in [Kind::Cpu, Kind::Gpu, Kind::Npu, Kind::Mem, Kind::Disk, Kind::Net, Kind::Battery] {
-            assert_eq!(glyphs(k).count(), short_label(k).len());
+            assert_eq!(glyphs(short_label(k)).count(), short_label(k).len());
         }
     }
 
@@ -850,7 +852,7 @@ impl Widget for DualChart {
         self.0
     }
     fn tagged(&self, t: &Theme, _m: &MetricsData) -> bool {
-        tag_fits(t, self.0, t.s(t.chart_w))
+        tag_fits(t, short_label(self.0), t.s(t.chart_w))
     }
     fn width(&self, _c: &mut Canvas, t: &Theme, _m: &MetricsData) -> i32 {
         label_width(t) + t.s(t.chart_w)
@@ -867,7 +869,7 @@ impl Widget for DualChart {
         let nb: Vec<f32> = b.iter().map(|v| v / max).collect();
         c.line_chart(x + 1, y + 1, w - 2, t.inner_h - 2, &na, ca, ca.alpha(0.35));
         c.line_chart(x + 1, y + 1, w - 2, t.inner_h - 2, &nb, cb, cb.alpha(0.35));
-        draw_tag(c, x, y, w, t, self.0);
+        draw_tag(c, x, y, w, t, short_label(self.0), &[]);
     }
 }
 

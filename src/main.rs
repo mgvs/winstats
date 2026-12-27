@@ -2637,13 +2637,14 @@ fn edit_label(entry: Option<usize>) {
     // CPU, memory and GPU charts as on the strip with the label typed, fed with made-up data
     // that drifts calmly
     let mut sim = PreviewSim::new();
+    // drawn like the strip, on a transparent canvas, then laid over the dialog's background
+    let mut strip = Canvas::new();
     let preview: input::PreviewFn = Box::new(move |c: &mut Canvas, w: i32, h: i32, text: &str, show: bool, advance: bool| {
         if advance {
             sim.step();
         }
-        c.resize(w.max(1), h.max(1));
-        c.clear();
-        c.fill_rect(0, 0, w, h, bg);
+        strip.resize(w.max(1), h.max(1));
+        strip.clear();
         let mut t = theme.clone();
         let text = text.trim();
         t.label = Some(if text.is_empty() { fallback.clone() } else { text.chars().take(LABEL_MAX).collect() });
@@ -2652,16 +2653,20 @@ fn edit_label(entry: Option<usize>) {
         let gap = t.s(if grouped { GROUPED_GAP_DIP } else { 6.0 });
         let lead = if grouped { widgets::label_width(&t) } else { 0 };
         let wt = ungroup(&t, grouped, charts[0].tagged(&t, &sim.data));
-        let total: i32 = lead + charts.iter().map(|wd| wd.width(c, &wt, &sim.data)).sum::<i32>() + gap * (charts.len() as i32 - 1);
+        let total: i32 = lead + charts.iter().map(|wd| wd.width(&mut strip, &wt, &sim.data)).sum::<i32>() + gap * (charts.len() as i32 - 1);
         let mut x = ((w - total) / 2).max(0);
         if grouped {
-            widgets::draw_label(c, x, (h - t.inner_h) / 2, &t, &t.label(Kind::Cpu));
+            widgets::draw_label(&mut strip, x, (h - t.inner_h) / 2, &t, &t.label(Kind::Cpu));
             x += lead;
         }
         for wd in &charts {
-            wd.draw(c, x, (h - t.inner_h) / 2, &wt, &sim.data);
-            x += wd.width(c, &wt, &sim.data) + gap;
+            wd.draw(&mut strip, x, (h - t.inner_h) / 2, &wt, &sim.data);
+            x += wd.width(&mut strip, &wt, &sim.data) + gap;
         }
+        c.resize(w.max(1), h.max(1));
+        c.clear();
+        c.fill_rect(0, 0, w, h, bg);
+        c.blit_rect(&strip, 0, 0, w, h, 0, 0);
     });
     let caption = tf("dialog.label_title", &[("name", &name)]);
     let extras = input::Extras { check: shown.map(|on| (t("menu.labels"), on)), preview: Some(preview) };
