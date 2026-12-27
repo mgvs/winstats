@@ -99,7 +99,7 @@ mod style_tests {
                 }
                 let accent = if style.system_accent() { crate::util::system_accent_for(light).unwrap() } else { crate::widgets::named_color("blue").unwrap() };
                 let theme = Theme {
-                    text, dim, accent, outline: None, light, scale: 1.25, inner_h: 20, labels: true, tags: false, font_scale: 1.0, split_pe: true, chart_w: 34.0, bar_w: 3.0,
+                    text, dim, accent, outline: None, light, scale: 1.25, inner_h: 20, labels: true, tags: false, frame: false, font_scale: 1.0, split_pe: true, chart_w: 34.0, bar_w: 3.0,
                     modes, label: None, net_rx: true, net_tx: true, net_bits: false, net_upload_first: false, temp_f: false, animate: true, battery_hours: 6, style, battery_view: Default::default(),
                 };
                 for kind in 0..2 {
@@ -176,7 +176,7 @@ mod style_tests {
         for light in [false, true] {
             let (text, dim) = if light { (Color::rgb(0x1B, 0x1B, 0x1B), Color::rgba(0x1B, 0x1B, 0x1B, 165)) } else { (Color::rgb(255, 255, 255), Color::rgba(255, 255, 255, 197)) };
             let theme = Theme {
-                text, dim, accent: crate::widgets::named_color("blue").unwrap(), outline: None, light, scale: 1.25, inner_h: 30, labels: true, tags: false, font_scale: 1.0, split_pe: true, chart_w: 48.0, bar_w: 3.0,
+                text, dim, accent: crate::widgets::named_color("blue").unwrap(), outline: None, light, scale: 1.25, inner_h: 30, labels: true, tags: false, frame: false, font_scale: 1.0, split_pe: true, chart_w: 48.0, bar_w: 3.0,
                 modes: [ColorMode::Accent; crate::widgets::MODULE_COUNT], label: None, net_rx: true, net_tx: true, net_bits: false, net_upload_first: false, temp_f: false, animate: false, battery_hours: 6, style: crate::style::Style::Windows, battery_view: Default::default(),
             };
             let w = theme.s(400.0 - 28.0);

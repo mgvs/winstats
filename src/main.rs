@@ -218,12 +218,17 @@ fn agent_theme(cfg: &Config, base: &Theme, key: &str, stale: bool) -> Theme {
     t
 }
 
-/// The theme a widget is drawn with: in the grouped layout the machine label sits before the group, so the widget keeps only its module label, and none when its metric name is drawn inside it.
-fn ungroup(t: &Theme, grouped: bool, tagged: bool) -> Cow<'_, Theme> {
+/// The theme a widget is drawn with: in the grouped layout the machine label sits before the group, so the widget keeps only its module label, and none when its metric name is drawn inside it; in the framed layout it also leaves its outline to the strip.
+fn ungroup(t: &Theme, grouped: bool, framed: bool, tagged: bool) -> Cow<'_, Theme> {
     if !grouped {
         return Cow::Borrowed(t);
     }
-    Cow::Owned(Theme { labels: t.labels && !tagged, label: None, ..t.clone() })
+    Cow::Owned(Theme { labels: t.labels && !tagged, label: None, frame: framed, ..t.clone() })
+}
+
+/// Whether a layout name puts one label per machine.
+fn grouped_like(layout: &str) -> bool {
+    matches!(layout, "grouped" | "framed")
 }
 
 /// The layout name in effect for this PC (`None`) or a remote machine.
@@ -612,6 +617,7 @@ impl App {
             inner_h: ((h as f32) * 0.55).round() as i32,
             labels: self.cfg.labels,
             tags: self.cfg.metric_names,
+            frame: false,
             font_scale: if self.cfg.font_scale > 0.5 { self.cfg.font_scale } else { 1.0 },
             split_pe: self.cfg.split_pe_cores,
             chart_w: self.cfg.chart_width.clamp(20, 200) as f32,
@@ -829,19 +835,28 @@ impl App {
         let h = if vertical { thick.min(theme.s(48.0)) } else { thick };
         let gap = theme.s(6.0);
         let edge = theme.s(6.0);
-        let grouped = |source: Option<&str>| !vertical && layout_of(&self.cfg, source) == "grouped";
+        let grouped = |source: Option<&str>| !vertical && grouped_like(layout_of(&self.cfg, source));
+        let framed = |source: Option<&str>| !vertical && layout_of(&self.cfg, source) == "framed";
         // natural widths; a chart marked as stretched (vertical taskbar) grows later to fill
         // what is left of its row
         let mut widths: Vec<i32> = Vec::with_capacity(self.widgets.len());
-        for w in self.widgets.iter() {
+        // boxes the framed layout outlines together: Some(whether the box has a label column)
+        let mut boxes: Vec<Option<bool>> = vec![None; self.widgets.len()];
+        for (w, boxed) in self.widgets.iter().zip(boxes.iter_mut()) {
             widths.push(match w.source() {
-                None => w.width(&mut self.canvas, &ungroup(&theme, grouped(None), w.tagged(&theme, &self.metrics)), &self.metrics),
+                None => {
+                    let t = ungroup(&theme, grouped(None), framed(None), w.tagged(&theme, &self.metrics));
+                    *boxed = (t.frame && w.boxed()).then_some(t.labels);
+                    w.width(&mut self.canvas, &t, &self.metrics)
+                }
                 // a remote machine that stopped answering fades to grey, then takes no room;
                 // its place in the order is kept
                 Some(key) => match self.remotes.agents.get(key) {
                     Some(a) if a.visible => {
                         let t = agent_theme(&self.cfg, &theme, key, a.stale);
-                        w.width(&mut self.canvas, &ungroup(&t, grouped(Some(key)), w.tagged(&t, &a.data)), &a.data)
+                        let t = ungroup(&t, grouped(Some(key)), framed(Some(key)), w.tagged(&t, &a.data));
+                        *boxed = (t.frame && w.boxed()).then_some(t.labels);
+                        w.width(&mut self.canvas, &t, &a.data)
                     }
                     _ => 0,
                 },
@@ -852,7 +867,7 @@ impl App {
         // cells: (widget index, main-axis start, cross-axis start, width)
         let mut cells: Vec<(usize, i32, i32, i32)> = Vec::with_capacity(visible.len());
         let total;
-        let mut spacing: Vec<(i32, i32, Option<Theme>)> = Vec::with_capacity(visible.len());
+        let mut spacing: Vec<(i32, i32, Option<Theme>, bool)> = Vec::with_capacity(visible.len());
         if vertical {
             // flow layout: a row takes the next widgets while they fit side by side, rows are
             // `h` tall; stretched charts share what is left of their row, other rows are centred
@@ -898,10 +913,14 @@ impl App {
         } else {
             let mut x = edge;
             let mut prev: Option<Option<&str>> = None;
+            let mut prev_boxed = false;
             for (i, w) in &visible {
                 let source = self.widgets[*i].source();
                 let head = prev != Some(source);
+                let joined = !head && prev_boxed && boxes[*i].is_some();
                 let before = match prev {
+                    // neighbours in a frame share one column, the divider; a label column starts 1 DIP after it
+                    _ if joined => if boxes[*i] == Some(true) { theme.s(1.0) } else { -1 },
                     Some(p) if head && (grouped(p) || grouped(source)) => theme.s(self.cfg.group_gap.min(100) as f32),
                     Some(_) if !head && grouped(source) => theme.s(GROUPED_GAP_DIP),
                     _ => gap,
@@ -916,9 +935,10 @@ impl App {
                 let lead = group.as_ref().map_or(0, widgets::label_width);
                 x += lead;
                 cells.push((*i, x, 0, *w));
-                spacing.push((lead, before, group));
+                spacing.push((lead, before, group, joined));
                 x += w;
                 prev = Some(source);
+                prev_boxed = boxes[*i].is_some();
             }
             total = if cells.is_empty() { edge * 2 } else { x + edge };
         }
@@ -937,9 +957,11 @@ impl App {
             self.layout_sig = sig.clone();
             log!("layout: {sig}");
         }
+        // framed layout: (left, right, colour) of each shared outline
+        let mut frames: Vec<(i32, i32, Color)> = Vec::new();
         for (k, (i, main, cross, w)) in cells.iter().enumerate() {
             let (wx, wy) = if vertical { (*cross, main + y) } else { (*main, y) };
-            if let Some((lead, _, Some(t))) = spacing.get(k) {
+            if let Some((lead, _, Some(t), _)) = spacing.get(k) {
                 widgets::draw_label(&mut self.canvas, wx - lead, wy, t, &t.label(self.widgets[*i].kind()));
             }
             // a stretched chart is drawn with the chart width that fills its cell
@@ -951,12 +973,24 @@ impl App {
             } else {
                 &theme
             };
+            if let Some(labelled) = boxes[*i] {
+                match frames.last_mut().filter(|_| spacing[k].3) {
+                    Some(f) => {
+                        self.canvas.fill_rect(f.1 - 1, wy + 1, 1, theme.inner_h - 2, f.2);
+                        f.1 = wx + w;
+                    }
+                    None => {
+                        let color = self.widgets[*i].source().map_or_else(|| th.stroke(), |key| agent_theme(&self.cfg, th, key, self.remotes.agents.get(key).map_or(false, |a| a.stale)).stroke());
+                        frames.push((wx - if labelled { theme.s(1.0) } else { 0 }, wx + w, color));
+                    }
+                }
+            }
             match self.widgets[*i].source() {
-                None => self.widgets[*i].draw(&mut self.canvas, wx, wy, &ungroup(th, grouped(None), self.widgets[*i].tagged(th, &self.metrics)), &self.metrics),
+                None => self.widgets[*i].draw(&mut self.canvas, wx, wy, &ungroup(th, grouped(None), framed(None), self.widgets[*i].tagged(th, &self.metrics)), &self.metrics),
                 Some(key) => {
                     if let Some(a) = self.remotes.agents.get(key) {
                         let t = agent_theme(&self.cfg, th, key, a.stale);
-                        self.widgets[*i].draw(&mut self.canvas, wx, wy, &ungroup(&t, grouped(Some(key)), self.widgets[*i].tagged(&t, &a.data)), &a.data);
+                        self.widgets[*i].draw(&mut self.canvas, wx, wy, &ungroup(&t, grouped(Some(key)), framed(Some(key)), self.widgets[*i].tagged(&t, &a.data)), &a.data);
                     }
                 }
             }
@@ -965,9 +999,12 @@ impl App {
             } else {
                 let (lead, before) = (spacing[k].0, spacing[k].1);
                 let after = spacing.get(k + 1).map_or(gap, |s| s.1);
-                (main - lead - before / 2, main + w + after / 2, 0, h)
+                (main - lead - before / 2, main + w + after.div_euclid(2), 0, h)
             };
             self.layout.push((*i, self.widgets[*i].kind(), cell.0, cell.1, cell.2, cell.3));
+        }
+        for (x0, x1, color) in frames {
+            self.canvas.stroke_round_rect(x0, y, x1 - x0, theme.inner_h, color);
         }
         if let Some(d) = self.drag.as_ref().filter(|d| d.active) {
             // dim the dragged widget and mark the insertion slot nearest to the pointer
@@ -1810,7 +1847,7 @@ const MENU_SPLIT_PE: usize = 204;
 const MENU_METRIC_NAMES: usize = 205;
 /// strip layout: MENU_LAYOUT_BASE + index in LAYOUTS
 const MENU_LAYOUT_BASE: usize = 206;
-const MENU_LABEL_PC: usize = 208;
+const MENU_LABEL_PC: usize = 209;
 /// vertical taskbar only: stretch one chart widget (+ CATALOG index)
 const MENU_STRETCH_BASE: usize = 560;
 /// per-module move: MENU_MOVE_BASE + module_index * 2 + (0 = left, 1 = right)
@@ -1889,7 +1926,8 @@ const RM_LAYOUT: usize = 190;
 const _: () = assert!(RM_STRETCH + widgets::CATALOG.len() <= RM_LAYOUT && RM_LAYOUT + LAYOUTS.len() < MENU_REMOTE_STRIDE);
 const TOP_COUNTS: &[u32] = &[5, 8, 10, 15, 20];
 /// (config name, i18n key) of the strip layouts
-const LAYOUTS: &[(&str, &str)] = &[("classic", "menu.layout_classic"), ("grouped", "menu.layout_grouped")];
+const LAYOUTS: &[(&str, &str)] = &[("classic", "menu.layout_classic"), ("grouped", "menu.layout_grouped"), ("framed", "menu.layout_framed")];
+const _: () = assert!(MENU_LAYOUT_BASE + LAYOUTS.len() <= MENU_LABEL_PC);
 /// gap between the widgets of one machine in the grouped layout
 const GROUPED_GAP_DIP: f32 = 3.0;
 /// (DIP, i18n key) for the Gap between machines menu
@@ -2163,8 +2201,9 @@ unsafe fn build_menu(st: &MenuState) -> Option<HMENU> {
         menu_item(settings, MENU_METRIC_NAMES, &t("menu.metric_names"), cfg.metric_names);
 
         let layout = CreatePopupMenu().ok()?;
+        let current = LAYOUTS.iter().find(|l| l.0 == cfg.strip_layout).map_or("classic", |l| l.0);
         for (i, (name, title)) in LAYOUTS.iter().enumerate() {
-            menu_item(layout, MENU_LAYOUT_BASE + i, &t(title), (cfg.strip_layout == "grouped") == (*name == "grouped"));
+            menu_item(layout, MENU_LAYOUT_BASE + i, &t(title), current == *name);
         }
         let _ = AppendMenuW(layout, MF_SEPARATOR, 0, PCWSTR::null());
         menu_item(layout, MENU_LABEL_PC, &t("menu.label_this_pc"), false);
@@ -2614,21 +2653,24 @@ fn edit_label(entry: Option<usize>) {
     let window = unsafe { windows::Win32::Graphics::Gdi::GetSysColor(windows::Win32::Graphics::Gdi::COLOR_WINDOW) };
     let bg = Color::rgb((window & 0xFF) as u8, ((window >> 8) & 0xFF) as u8, ((window >> 16) & 0xFF) as u8);
     let light = bg.r as u32 + bg.g as u32 + bg.b as u32 > 3 * 128;
-    // the machine's key (`None` = this PC), name, label, whether labels show, grouped preview and
+    // the machine's key (`None` = this PC), name, label, whether labels show, grouped and framed preview and
     // the strip's theme for it
-    let Some((key, name, current, shown, grouped, theme, dpi, above)) = with_app(|app| {
+    let Some((key, name, current, shown, grouped, framed, theme, dpi, above)) = with_app(|app| {
         app.popup.hide("label");
         let (dpi, above) = dialog_anchor(app);
+        let vertical = app.taskbar.as_ref().map_or(false, |t| t.vertical());
         let Some(entry) = entry else {
             let current = local_label(&app.cfg);
-            return Some((None, std::env::var("COMPUTERNAME").unwrap_or_default(), current, None, true, app.theme_for(light), dpi, above));
+            let framed = !vertical && layout_of(&app.cfg, None) == "framed";
+            return Some((None, std::env::var("COMPUTERNAME").unwrap_or_default(), current, None, true, framed, app.theme_for(light), dpi, above));
         };
         let key = app.menu_remote.get(entry)?.key.clone()?;
         let rc = app.cfg.remotes.get(&key)?;
         let current = if rc.label.is_empty() { default_label(&rc.name) } else { rc.label.clone() };
         let theme = remote_theme(&app.cfg, &app.theme_for(light), &key);
-        let grouped = !app.taskbar.as_ref().map_or(false, |t| t.vertical()) && layout_of(&app.cfg, Some(&key)) == "grouped";
-        Some((Some(key), rc.name.clone(), current, Some(rc.labels), grouped, theme, dpi, above))
+        let layout = if vertical { "classic" } else { layout_of(&app.cfg, Some(&key)) };
+        let (grouped, framed) = (grouped_like(layout), layout == "framed");
+        Some((Some(key), rc.name.clone(), current, Some(rc.labels), grouped, framed, theme, dpi, above))
     })
     .flatten() else {
         return;
@@ -2650,18 +2692,25 @@ fn edit_label(entry: Option<usize>) {
         t.label = Some(if text.is_empty() { fallback.clone() } else { text.chars().take(LABEL_MAX).collect() });
         t.labels = show || shown.is_none();
         let charts = [widgets::Line(Kind::Cpu), widgets::Line(Kind::Mem), widgets::Line(Kind::Gpu)];
-        let gap = t.s(if grouped { GROUPED_GAP_DIP } else { 6.0 });
         let lead = if grouped { widgets::label_width(&t) } else { 0 };
-        let wt = ungroup(&t, grouped, charts[0].tagged(&t, &sim.data));
+        let wt = ungroup(&t, grouped, framed, charts[0].tagged(&t, &sim.data));
+        let gap = if framed { if wt.labels { t.s(1.0) } else { -1 } } else { t.s(if grouped { GROUPED_GAP_DIP } else { 6.0 }) };
         let total: i32 = lead + charts.iter().map(|wd| wd.width(&mut strip, &wt, &sim.data)).sum::<i32>() + gap * (charts.len() as i32 - 1);
         let mut x = ((w - total) / 2).max(0);
         if grouped {
             widgets::draw_label(&mut strip, x, (h - t.inner_h) / 2, &t, &t.label(Kind::Cpu));
             x += lead;
         }
-        for wd in &charts {
+        let left = x - if framed && wt.labels { t.s(1.0) } else { 0 };
+        for (i, wd) in charts.iter().enumerate() {
+            if framed && i > 0 {
+                strip.fill_rect(x - gap - 1, (h - t.inner_h) / 2 + 1, 1, t.inner_h - 2, t.stroke());
+            }
             wd.draw(&mut strip, x, (h - t.inner_h) / 2, &wt, &sim.data);
             x += wd.width(&mut strip, &wt, &sim.data) + gap;
+        }
+        if framed {
+            strip.stroke_round_rect(left, (h - t.inner_h) / 2, x - gap - left, t.inner_h, t.stroke());
         }
         c.resize(w.max(1), h.max(1));
         c.clear();
@@ -3228,11 +3277,11 @@ impl App {
                 }
             }
             (Some(key), v) if (RM_LAYOUT..=RM_LAYOUT + LAYOUTS.len()).contains(&v) => {
-                let was = layout_of(&self.cfg, Some(&key)) == "grouped";
+                let was = grouped_like(layout_of(&self.cfg, Some(&key)));
                 if let Some(rc) = self.cfg.remotes.get_mut(&key) {
                     rc.layout = if v == RM_LAYOUT { String::new() } else { LAYOUTS[v - RM_LAYOUT - 1].0.into() };
                 }
-                self.cfg.metric_names |= !was && layout_of(&self.cfg, Some(&key)) == "grouped";
+                self.cfg.metric_names |= !was && grouped_like(layout_of(&self.cfg, Some(&key)));
             }
             (Some(key), RM_SPLIT_PE) => {
                 if let Some(rc) = self.cfg.remotes.get_mut(&key) {
@@ -3290,7 +3339,7 @@ impl App {
             MENU_METRIC_NAMES => self.cfg.metric_names = !self.cfg.metric_names,
             c if (MENU_LAYOUT_BASE..MENU_LAYOUT_BASE + LAYOUTS.len()).contains(&c) => {
                 let new = LAYOUTS[c - MENU_LAYOUT_BASE].0;
-                self.cfg.metric_names |= new == "grouped" && self.cfg.strip_layout != "grouped";
+                self.cfg.metric_names |= grouped_like(new) && !grouped_like(&self.cfg.strip_layout);
                 self.cfg.strip_layout = new.into();
             }
             c if (MENU_GAP_BASE..MENU_GAP_BASE + GROUP_GAPS.len()).contains(&c) => self.cfg.group_gap = GROUP_GAPS[c - MENU_GAP_BASE].0,

@@ -68,6 +68,11 @@ remote machine can keep its own layout:
 
 ![grouped by machine](docs/strip-grouped.png)
 
+Framed, `strip_layout = "framed"`: grouped, with one outline around a machine's neighbouring charts and CPU bars and a
+thin divider between them:
+
+![framed](docs/strip-framed.png)
+
 <p align="center"><img src="docs/menu-layout.png" alt="Settings > Layout submenu" width="424"></p>
 
 A taskbar docked at the left or right edge gets a column instead of a strip: the widgets go into rows as wide as the
@@ -150,10 +155,10 @@ Controls:
 - Right click opens a Stats-style settings menu: a submenu per module (CPU, GPU, RAM, Disk, Network, Battery) with a
   checkable entry per widget type and a Colour submenu (Accent / By utilisation / Monochrome / palette: System accent,
   Blue, Green, Red, Orange, Yellow, Purple, Pink, Teal, Cyan, Indigo, White, Black), plus Settings with Labels, Metric
-  names (CPU / NET / DSK inside the charts and the CPU bars), Layout (Classic / Grouped, *Label for this PC…*, Gap
-  between machines; choosing Grouped switches Metric names on; greyed out on a vertical taskbar), Accent colour, Font
-  size, Chart width (from Extra small up), Bar width (of the CPU core bars, the same for every machine), Top processes
-  (5 / 10 / 15 / 20 rows in the popup lists), Position, Update interval, Theme, Language.
+  names (CPU / NET / DSK inside the charts and the CPU bars), Layout (Classic / Grouped / Framed, *Label for this PC…*,
+  Gap between machines; choosing Grouped or Framed switches Metric names on; greyed out on a vertical taskbar),
+  Accent colour, Font size, Chart width (from Extra small up), Bar width (of the CPU core bars, the same for every
+  machine), Top processes (5 / 10 / 15 / 20 rows in the popup lists), Position, Update interval, Theme, Language.
   Changes apply immediately and are written to the config; the menu stays open after a toggle, so several settings
   can be changed in one visit (a click outside or Esc closes it), and the palette entries show their colour in the
   check column. Below that: Start with Windows
@@ -194,10 +199,10 @@ offset = 0              # shift from that edge, in DIP
 widgets = ["cpu_bars", "cpu_line", "mem", "gpu", "npu", "net", "disk", "battery"]
 update_ms = 1000
 labels = true           # vertical CPU / NET / DSK labels like in Stats
-strip_layout = "classic" # "classic" = a label per chart, "grouped" = one label per machine (horizontal taskbar)
+strip_layout = "classic" # classic | grouped | framed (label per chart / per machine / per machine, shared outline)
 metric_names = false    # metric name (CPU, RAM, NET...) in the top-left corner of each chart and of the CPU bars
-pc_label = ""           # this PC's label in the grouped layout (up to 4 characters), "" = from the computer name
-group_gap = 12          # grouped layout: gap between machines in DIP (Small 8 / Medium 12 / Large 18)
+pc_label = ""           # this PC's label in grouped and framed (up to 4 characters), "" = from the computer name
+group_gap = 12          # grouped and framed layouts: gap between machines in DIP (Small 8 / Medium 12 / Large 18)
 stretched = []          # vertical taskbar: charts that fill the rest of their row ("cpu_line", "pi4/net_chart")
 disk = "C:"
 accent = "blue"         # palette name, "system" (Windows accent colour) or "#RRGGBB"
@@ -312,9 +317,9 @@ How it fits together:
    that are connected and answering.
 3. The machine gets a submenu like a local module: CPU / RAM / Disk / Network, plus GPU and Battery when the agent
    reports them, with the widget types, a Colour submenu per module, Show P / E splitter and Group P / E cores when
-   the machine has two kinds of cores, Labels, Layout (follow the global setting, Classic or Grouped; choosing Grouped
-   switches Metric names on; greyed out on a vertical taskbar), Move left / right (the whole machine moves as a
-   block), and Forget. It starts with a CPU history and a memory percentage.
+   the machine has two kinds of cores, Labels, Layout (follow the global setting, Classic, Grouped or Framed; choosing
+   Grouped or Framed switches Metric names on; greyed out on a vertical taskbar), Move left / right (the whole machine
+   moves as a block), and Forget. It starts with a CPU history and a memory percentage.
 4. Click a remote widget for its popup: the same layout as the local ones, with the machine's name in the title,
    the CPU temperature, the load average, the GPU's clock and sensors, the fans and the power draw when the agent
    reports them, and the process lists from that machine (the GPU one where the agent can tell, see below).
@@ -427,7 +432,7 @@ name = "node1-nv1"
 address = "10.10.24.81:47778"  # learned from the beacon, or typed in
 enabled = true
 label = "N1"
-layout = ""                    # "" = follow strip_layout, "classic" or "grouped" for this machine
+layout = ""                    # "" = follow strip_layout, "classic", "grouped" or "framed" for this machine
 token = ""
 net_disabled = []
 disks_disabled = []

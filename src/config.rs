@@ -19,7 +19,7 @@ pub struct Config {
     pub update_ms: u32,
     /// Draw a 3-letter vertical label next to chart widgets.
     pub labels: bool,
-    /// Strip layout: "classic" (a label per chart) or "grouped" (a label per machine).
+    /// Strip layout: "classic" (a label per chart), "grouped" (a label per machine) or "framed" (grouped, one outline around neighbouring boxes).
     pub strip_layout: String,
     /// Draw the metric name in the top-left corner of charts and CPU bars.
     pub metric_names: bool,
@@ -235,7 +235,7 @@ pub struct RemoteCfg {
     pub disks_disabled: Vec<String>,
     /// vertical label next to this machine's widgets on / off (the global `labels` covers this PC only)
     pub labels: bool,
-    /// this machine's strip layout: "classic", "grouped" or "" = follow `strip_layout`
+    /// this machine's strip layout: "classic", "grouped", "framed" or "" = follow `strip_layout`
     pub layout: String,
     /// divider between P and E cores (and clusters) in this machine's bar chart
     pub split_pe: bool,

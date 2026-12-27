@@ -40,6 +40,8 @@ pub struct Theme {
     pub inner_h: i32,
     pub labels: bool,
     pub tags: bool,
+    /// boxed widgets' own outline is invisible: the strip draws one around the whole run
+    pub frame: bool,
     /// multiplier for widget text (Font size menu)
     pub font_scale: f32,
     /// draw a gap + divider between P and E cores
@@ -74,6 +76,9 @@ pub struct Theme {
 impl Theme {
     /// Box outlines around bars and charts.
     pub fn stroke(&self) -> Color {
+        if self.frame {
+            return self.dim.alpha(0.0);
+        }
         self.outline.unwrap_or(self.dim.alpha(0.7))
     }
     /// Labels next to and above the values.
@@ -354,6 +359,10 @@ pub trait Widget {
     fn kind(&self) -> Kind;
     fn width(&self, c: &mut Canvas, t: &Theme, m: &MetricsData) -> i32;
     fn draw(&self, c: &mut Canvas, x: i32, y: i32, t: &Theme, m: &MetricsData);
+    /// whether this widget draws its own outline box, which the framed layout merges with its neighbours'
+    fn boxed(&self) -> bool {
+        false
+    }
     /// whether the metric name is drawn inside this widget, which then needs no label column
     fn tagged(&self, _t: &Theme, _m: &MetricsData) -> bool {
         false
@@ -379,6 +388,9 @@ impl Widget for Remote {
     }
     fn draw(&self, c: &mut Canvas, x: i32, y: i32, t: &Theme, m: &MetricsData) {
         self.inner.draw(c, x, y, t, m)
+    }
+    fn boxed(&self) -> bool {
+        self.inner.boxed()
     }
     fn tagged(&self, t: &Theme, m: &MetricsData) -> bool {
         self.inner.tagged(t, m)
@@ -548,6 +560,9 @@ impl Widget for CpuBars {
     fn kind(&self) -> Kind {
         Kind::Cpu
     }
+    fn boxed(&self) -> bool {
+        true
+    }
     fn tagged(&self, t: &Theme, m: &MetricsData) -> bool {
         tag_fits(t, short_label(Kind::Cpu), bars_box_width(t, m))
     }
@@ -595,6 +610,9 @@ pub struct Line(pub Kind);
 impl Widget for Line {
     fn kind(&self) -> Kind {
         self.0
+    }
+    fn boxed(&self) -> bool {
+        true
     }
     fn tagged(&self, t: &Theme, _m: &MetricsData) -> bool {
         tag_fits(t, short_label(self.0), t.s(t.chart_w))
@@ -715,7 +733,7 @@ mod speed_order_tests {
     fn theme(mode: ColorMode) -> Theme {
         Theme {
             text: WHITE, dim: Color::rgb(128, 128, 128), accent: BLUE, outline: None,
-            light: false, scale: 1.0, inner_h: 24, labels: true, tags: false, font_scale: 1.0,
+            light: false, scale: 1.0, inner_h: 24, labels: true, tags: false, frame: false, font_scale: 1.0,
             split_pe: true, chart_w: 34.0, bar_w: 3.0, modes: [mode; MODULE_COUNT], label: None,
             net_rx: true, net_tx: true, net_bits: false, net_upload_first: false, temp_f: false, animate: false, battery_hours: 6, style: crate::style::Style::Windows,
             battery_view: BatteryView::Horizontal,
@@ -850,6 +868,9 @@ pub struct DualChart(pub Kind);
 impl Widget for DualChart {
     fn kind(&self) -> Kind {
         self.0
+    }
+    fn boxed(&self) -> bool {
+        true
     }
     fn tagged(&self, t: &Theme, _m: &MetricsData) -> bool {
         tag_fits(t, short_label(self.0), t.s(t.chart_w))
