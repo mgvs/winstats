@@ -16,6 +16,8 @@ mini = "百分比"
 used_free = "已用 / 可用"
 speed = "速度"
 chart = "图表"
+load_chart = "负载图表"
+io_chart = "I/O 图表"
 battery = "电池"
 
 [menu]

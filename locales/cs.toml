@@ -16,6 +16,8 @@ mini = "Procenta"
 used_free = "Použito / volné"
 speed = "Rychlost"
 chart = "Graf"
+load_chart = "Graf zatížení"
+io_chart = "Graf I/O"
 battery = "Baterie"
 
 [menu]

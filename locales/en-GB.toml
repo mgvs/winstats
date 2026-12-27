@@ -17,6 +17,8 @@ mini = "Mini"
 used_free = "Used / Free"
 speed = "Speed"
 chart = "Chart"
+load_chart = "Load chart"
+io_chart = "I/O chart"
 battery = "Battery"
 
 [menu]

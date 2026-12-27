@@ -1,7 +1,7 @@
-//! Taskbar widgets: BarChart, LineChart, Mini, Speed, DualChart, Battery.
+//! Taskbar widgets: BarChart, LineChart, Mini, Speed, DualChart, Overlay, Battery.
 //! Every widget draws into a horizontal strip of height `Theme::inner_h`.
 
-use crate::canvas::{Canvas, Color, FontSpec, FW_NORMAL, FW_SEMIBOLD, usage_color, GREEN, RED, YELLOW};
+use crate::canvas::{Canvas, Color, FontSpec, FW_NORMAL, FW_SEMIBOLD, usage_color, GREEN, ORANGE, RED, WHITE, YELLOW};
 use crate::metrics::MetricsData;
 use crate::util::{format_bytes_rate, format_net_rate, format_size};
 
@@ -104,6 +104,11 @@ impl Theme {
             Some(l) if !l.is_empty() => l.chars().take(LABEL_MAX).collect::<String>().to_uppercase(),
             _ => short_label(k).to_string(),
         }
+    }
+
+    /// True for the all-grey theme of a remote machine that has stopped answering.
+    fn stale(&self) -> bool {
+        self.text == self.dim.alpha(0.6)
     }
 
     pub fn mode(&self, k: Kind) -> ColorMode {
@@ -212,6 +217,7 @@ pub const CATALOG: &[(Kind, &str, &str)] = &[
     (Kind::Cpu, "cpu_bars", "widget.bar_chart"),
     (Kind::Cpu, "cpu_line", "widget.line_chart"),
     (Kind::Cpu, "cpu_mini", "widget.mini"),
+    (Kind::Cpu, "load_chart", "widget.load_chart"),
     (Kind::Gpu, "gpu", "widget.mini"),
     (Kind::Gpu, "gpu_line", "widget.line_chart"),
     (Kind::Npu, "npu", "widget.mini"),
@@ -223,6 +229,7 @@ pub const CATALOG: &[(Kind, &str, &str)] = &[
     (Kind::Disk, "disk_chart", "widget.chart"),
     (Kind::Net, "net", "widget.speed"),
     (Kind::Net, "net_chart", "widget.chart"),
+    (Kind::Net, "io_chart", "widget.io_chart"),
     (Kind::Battery, "battery", "widget.battery"),
 ];
 
@@ -367,6 +374,10 @@ pub trait Widget {
     fn tagged(&self, _t: &Theme, _m: &MetricsData) -> bool {
         false
     }
+    /// tooltip text in place of the module name; `bits` shows network speeds in bits per second
+    fn tip(&self, _m: &MetricsData, _bits: bool) -> Option<String> {
+        None
+    }
     /// remote machine key this widget shows; None for the local machine
     fn source(&self) -> Option<&str> {
         None
@@ -394,6 +405,9 @@ impl Widget for Remote {
     }
     fn tagged(&self, t: &Theme, m: &MetricsData) -> bool {
         self.inner.tagged(t, m)
+    }
+    fn tip(&self, m: &MetricsData, bits: bool) -> Option<String> {
+        self.inner.tip(m, bits)
     }
     fn source(&self) -> Option<&str> {
         Some(&self.key)
@@ -426,6 +440,8 @@ pub fn build(names: &[String]) -> Vec<Box<dyn Widget>> {
             "disk_chart" => out.push(Box::new(DualChart(Kind::Disk))),
             "net" => out.push(Box::new(Speed(Kind::Net))),
             "net_chart" => out.push(Box::new(DualChart(Kind::Net))),
+            "load_chart" => out.push(Box::new(Overlay(Kind::Cpu))),
+            "io_chart" => out.push(Box::new(Overlay(Kind::Net))),
             "battery" => out.push(Box::new(BatteryWidget)),
             other => crate::log!("unknown widget '{other}' in config"),
         }
@@ -771,6 +787,9 @@ mod speed_order_tests {
         for k in [Kind::Cpu, Kind::Gpu, Kind::Npu, Kind::Mem, Kind::Disk, Kind::Net, Kind::Battery] {
             assert_eq!(glyphs(short_label(k)).count(), short_label(k).len());
         }
+        for s in ["CMG", "NUD"] {
+            assert_eq!(glyphs(s).count(), s.len());
+        }
     }
 
     #[test]
@@ -891,6 +910,82 @@ impl Widget for DualChart {
         c.line_chart(x + 1, y + 1, w - 2, t.inner_h - 2, &na, ca, ca.alpha(0.35));
         c.line_chart(x + 1, y + 1, w - 2, t.inner_h - 2, &nb, cb, cb.alpha(0.35));
         draw_tag(c, x, y, w, t, short_label(self.0), &[]);
+    }
+}
+
+// ---------------------------------------------------------------- overlay chart (load / network and disk)
+
+/// Several metrics as lines in one chart: CPU, RAM and GPU load (Cpu) or download, upload and disk activity (Net).
+pub struct Overlay(pub Kind);
+
+impl Overlay {
+    /// One letter per line, in the order of `colors` and `series`; a machine without a GPU has no G.
+    fn letters(&self, m: &MetricsData) -> &'static str {
+        match (self.0, m.gpu) {
+            (Kind::Cpu, Some(_)) => "CMG",
+            (Kind::Cpu, None) => "CM",
+            _ => "NUD",
+        }
+    }
+
+    /// Fixed colours whatever the colour modes, so the lines stay apart.
+    fn colors(&self, t: &Theme) -> [Color; 3] {
+        if t.stale() {
+            return [t.text; 3];
+        }
+        let c = if self.0 == Kind::Cpu { [GREEN, WHITE, ORANGE] } else { [DOWN, UP, READ] };
+        c.map(|c| readable(c, t.light))
+    }
+
+    /// Histories in 0..1: load as it is, each I/O series against its own recent maximum.
+    fn series(&self, m: &MetricsData, t: &Theme) -> Vec<Vec<f32>> {
+        if self.0 == Kind::Cpu {
+            return [Kind::Cpu, Kind::Mem, Kind::Gpu].iter().take(self.letters(m).len()).map(|k| history(*k, m)).collect();
+        }
+        let (rx, tx, _, _, net_floor) = pair_history(Kind::Net, m, t);
+        let (read, write, _, _, disk_floor) = pair_history(Kind::Disk, m, t);
+        let disk = read.iter().zip(&write).map(|(r, w)| r + w).collect();
+        [(rx, net_floor), (tx, net_floor), (disk, disk_floor)].into_iter().map(|(v, floor): (Vec<f32>, f32)| {
+            let max = v.iter().cloned().fold(floor, f32::max);
+            v.iter().map(|v| v / max).collect()
+        }).collect()
+    }
+}
+
+impl Widget for Overlay {
+    fn kind(&self) -> Kind {
+        self.0
+    }
+    fn boxed(&self) -> bool {
+        true
+    }
+    fn tagged(&self, t: &Theme, m: &MetricsData) -> bool {
+        tag_fits(t, self.letters(m), t.s(t.chart_w))
+    }
+    fn tip(&self, m: &MetricsData, bits: bool) -> Option<String> {
+        let parts = if self.0 == Kind::Cpu {
+            [Kind::Cpu, Kind::Mem, Kind::Gpu].iter().filter_map(|k| value(*k, m).map(|v| format!("{} {}", short_label(*k), pct_text(Some(v))))).collect()
+        } else {
+            let t = crate::i18n::t;
+            vec![format!("{} {}", t("popup.download"), format_net_rate(m.net_rx, bits)), format!("{} {}", t("popup.upload"), format_net_rate(m.net_tx, bits)), format!("{} {}", t("popup.disk"), format_bytes_rate(m.disk_read + m.disk_write))]
+        };
+        Some(parts.join(" \u{00B7} "))
+    }
+    fn width(&self, _c: &mut Canvas, t: &Theme, _m: &MetricsData) -> i32 {
+        label_width(t) + t.s(t.chart_w)
+    }
+
+    fn draw(&self, c: &mut Canvas, x: i32, y: i32, t: &Theme, m: &MetricsData) {
+        let label = if t.label.as_deref().map_or(true, str::is_empty) { if self.0 == Kind::Cpu { "SYS" } else { "IO" }.to_string() } else { t.label(self.0) };
+        draw_label(c, x, y, t, &label);
+        let x = x + label_width(t);
+        let w = t.s(t.chart_w);
+        c.stroke_round_rect(x, y, w, t.inner_h, t.stroke());
+        let colors = self.colors(t);
+        for (vals, col) in self.series(m, t).iter().zip(colors).rev() {
+            c.line_chart(x + 1, y + 1, w - 2, t.inner_h - 2, vals, col, col.alpha(0.0));
+        }
+        draw_tag(c, x, y, w, t, self.letters(m), &colors);
     }
 }
 

@@ -1089,12 +1089,15 @@ impl App {
                 } else {
                     RECT { left: *p0, top: *q0, right: *p1, bottom: *q1 }
                 };
-                let text = match self.widgets.get(*i).and_then(|w| w.source()) {
-                    None => kind.title(),
+                let widget = self.widgets.get(*i);
+                let bits = self.cfg.net_unit == "bits";
+                let text = match widget.and_then(|w| w.source()) {
+                    None => widget.and_then(|w| w.tip(&self.metrics, bits)).unwrap_or_else(|| kind.title()),
                     Some(key) => {
                         let name = self.cfg.remotes.get(key).map(|r| r.name.clone()).filter(|n| !n.is_empty()).unwrap_or_else(|| key.to_string());
                         let stale = self.remotes.agents.get(key).map_or(true, |a| a.stale);
-                        let mut s = format!("{name}: {}", kind.title());
+                        let values = self.remotes.agents.get(key).and_then(|a| widget.and_then(|w| w.tip(&a.data, bits)));
+                        let mut s = format!("{name}: {}", values.unwrap_or_else(|| kind.title()));
                         if stale {
                             s.push_str(&format!(" \u{00B7} {}", t("remote.offline")));
                         }

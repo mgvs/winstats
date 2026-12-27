@@ -16,6 +16,8 @@ mini = "Ποσοστό"
 used_free = "Σε χρήση / ελεύθερη"
 speed = "Ταχύτητα"
 chart = "Γράφημα"
+load_chart = "Γράφημα φόρτου"
+io_chart = "Γράφημα I/O"
 battery = "Μπαταρία"
 
 [menu]

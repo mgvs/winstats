@@ -16,6 +16,8 @@ mini = "Procent"
 used_free = "Folosită / liberă"
 speed = "Viteză"
 chart = "Grafic"
+load_chart = "Grafic de încărcare"
+io_chart = "Grafic I/O"
 battery = "Baterie"
 
 [menu]

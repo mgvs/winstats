@@ -16,6 +16,8 @@ mini = "Yüzde"
 used_free = "Kullanılan / boş"
 speed = "Hız"
 chart = "Grafik"
+load_chart = "Yük grafiği"
+io_chart = "G/Ç grafiği"
 battery = "Pil"
 
 [menu]

@@ -75,6 +75,11 @@ thin divider between them:
 
 <p align="center"><img src="docs/menu-layout.png" alt="Settings > Layout submenu" width="424"></p>
 
+Fewer, denser charts: *Load chart* (CPU submenu) draws CPU, RAM and GPU as lines in one chart, *I/O chart* (Network
+submenu) does the same for download, upload and disk activity:
+
+![overlay charts](docs/strip-overlay.png)
+
 A taskbar docked at the left or right edge gets a column instead of a strip: the widgets go into rows as wide as the
 taskbar, as many per row as fit, and any chart can be set to *Stretch chart* in its module menu to take what is
 left of its row next to the fixed-width widgets. Popups open beside the taskbar. Mixed rows with the CPU and disk
@@ -175,12 +180,12 @@ Widget types per module:
 
 | module | widgets |
 |---|---|
-| CPU | `cpu_bars` (one bar per core), `cpu_line` (history), `cpu_mini` (percent) |
+| CPU | `cpu_bars` (one bar per core), `cpu_line` (history), `cpu_mini` (percent), `load_chart` (CPU, RAM and GPU in one chart) |
 | GPU | `gpu` (percent), `gpu_line` (history) |
 | NPU | `npu` (percent), `npu_line` (history) |
 | RAM | `mem` (percent), `mem_line` (history), `mem_text` (used on top, free below, like the Memory widget in Stats) |
 | Disk | `disk` (read/write as numbers), `disk_chart` (chart) |
-| Network | `net` (receive/transmit as numbers), `net_chart` (chart) |
+| Network | `net` (receive/transmit as numbers), `net_chart` (chart), `io_chart` (network and disk in one chart) |
 | Battery | `battery` |
 
 Modules the machine cannot feed are greyed out in the menu and left out of the widget list on first start: GPU when

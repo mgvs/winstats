@@ -16,6 +16,8 @@ mini = "Procentai"
 used_free = "Naudojama / laisva"
 speed = "Greitis"
 chart = "Grafikas"
+load_chart = "Apkrovos grafikas"
+io_chart = "Įvesties/išvesties grafikas"
 battery = "Baterija"
 
 [menu]

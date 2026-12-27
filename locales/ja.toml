@@ -16,6 +16,8 @@ mini = "パーセント"
 used_free = "使用中 / 空き"
 speed = "速度"
 chart = "グラフ"
+load_chart = "負荷グラフ"
+io_chart = "I/O グラフ"
 battery = "バッテリー"
 
 [menu]

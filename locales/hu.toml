@@ -16,6 +16,8 @@ mini = "Százalék"
 used_free = "Használt / szabad"
 speed = "Sebesség"
 chart = "Diagram"
+load_chart = "Terhelési diagram"
+io_chart = "I/O diagram"
 battery = "Akkumulátor"
 
 [menu]

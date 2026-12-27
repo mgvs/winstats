@@ -16,6 +16,8 @@ mini = "Protsent"
 used_free = "Kasutusel / vaba"
 speed = "Kiirus"
 chart = "Graafik"
+load_chart = "Koormuse graafik"
+io_chart = "I/O graafik"
 battery = "Aku"
 
 [menu]

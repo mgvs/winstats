@@ -16,6 +16,8 @@ mini = "Procenti"
 used_free = "Izmantots / brīvs"
 speed = "Ātrums"
 chart = "Grafiks"
+load_chart = "Noslodzes grafiks"
+io_chart = "Ievades/izvades grafiks"
 battery = "Akumulators"
 
 [menu]

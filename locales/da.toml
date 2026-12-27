@@ -16,6 +16,8 @@ mini = "Procent"
 used_free = "Brugt / ledig"
 speed = "Hastighed"
 chart = "Graf"
+load_chart = "Belastningsgraf"
+io_chart = "I/O-graf"
 battery = "Batteri"
 
 [menu]
