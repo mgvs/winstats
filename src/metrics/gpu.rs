@@ -22,7 +22,7 @@ pub struct AdapterInfo {
     pub load: Option<f32>,
     /// temperature, clocks, power; read for the primary adapter while the popup is open
     pub perf: super::gpuperf::Perf,
-    /// GPU memory in use on this adapter (popup only, GPU Adapter Memory counters), bytes
+    /// GPU memory in use on this adapter (GPU Adapter Memory counters; shared: popup only), bytes
     pub dedicated_used: Option<u64>,
     pub shared_used: Option<u64>,
     /// device power state from Windows (0 = D0 awake, 3 = D3 asleep); battery popup only
@@ -203,8 +203,8 @@ pub struct Gpu {
     amd: Option<Option<(super::amd::Amd, Vec<(u64, u32)>)>>,
     /// (LUID, load 0..1) the drivers reported on the last sample
     pub hw_loads: Vec<(u64, f32)>,
-    /// dedicated memory in use per LUID, every tick (the popup's `dedicated_used` is read only
-    /// while it is open): whether a GPU is awake enough to ask its driver
+    /// dedicated memory in use per LUID, every tick: whether a GPU is awake enough to ask its
+    /// driver
     resident: std::collections::HashMap<u64, u64>,
     pub name: String,
     pub vram_total: u64,
@@ -349,9 +349,14 @@ impl Gpu {
         best.or_else(|| loads.values().cloned().reduce(f32::max))
     }
 
-    /// Dedicated memory in use per LUID from the per-tick counters.
+    /// Dedicated memory in use per LUID from the per-tick counters, also each adapter's (the VRAM history).
     pub fn set_resident(&mut self, mem: &std::collections::HashMap<u64, u64>) {
         self.resident = mem.clone();
+        for i in 0..self.adapters.len() {
+            if let Some(m) = self.luids_of(self.adapters[i].luid).filter_map(|l| mem.get(&l).copied()).max() {
+                self.adapters[i].dedicated_used = Some(m);
+            }
+        }
     }
 
     /// (LUID, load 0..1) of the adapters whose driver reports engine activity (AMD Overdrive 8).

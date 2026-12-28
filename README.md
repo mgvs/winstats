@@ -161,12 +161,15 @@ Widget types per module:
 | module | widgets |
 |---|---|
 | CPU | `cpu_bars` (one bar per core), `cpu_line` (history), `cpu_mini` (percent) |
-| GPU | `gpu` (percent), `gpu_line` (history) |
+| GPU | `gpu` (percent), `gpu_line` (history), `vram` (video memory in percent), `vram_line` (its history), `vram_text` (used on top, total below) |
 | NPU | `npu` (percent), `npu_line` (history) |
 | RAM | `mem` (percent), `mem_line` (history), `mem_text` (used on top, free below, like the Memory widget in Stats) |
 | Disk | `disk` (read/write as numbers), `disk_chart` (chart) |
 | Network | `net` (receive/transmit as numbers), `net_chart` (chart) |
 | Battery | `battery` |
+
+The `vram` widgets show the dedicated video memory in use of the same GPU as `gpu`, for local and remote machines; hover
+one for used / total.
 
 Modules the machine cannot feed are greyed out in the menu and left out of the widget list on first start: GPU when
 the PDH "GPU Engine" counters do not exist, Battery on machines without one. The NPU module is there only on machines

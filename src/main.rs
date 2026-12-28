@@ -1002,12 +1002,14 @@ impl App {
                 } else {
                     RECT { left: *p0, top: *q0, right: *p1, bottom: *q1 }
                 };
-                let text = match self.widgets.get(*i).and_then(|w| w.source()) {
-                    None => kind.title(),
+                let widget = self.widgets.get(*i);
+                let text = match widget.and_then(|w| w.source()) {
+                    None => widget.and_then(|w| w.tip(&self.metrics)).unwrap_or_else(|| kind.title()),
                     Some(key) => {
                         let name = self.cfg.remotes.get(key).map(|r| r.name.clone()).filter(|n| !n.is_empty()).unwrap_or_else(|| key.to_string());
                         let stale = self.remotes.agents.get(key).map_or(true, |a| a.stale);
-                        let mut s = format!("{name}: {}", kind.title());
+                        let tip = widget.zip(self.remotes.agents.get(key)).and_then(|(w, a)| w.tip(&a.data)).unwrap_or_else(|| kind.title());
+                        let mut s = format!("{name}: {tip}");
                         if stale {
                             s.push_str(&format!(" \u{00B7} {}", t("remote.offline")));
                         }
@@ -2556,7 +2558,7 @@ fn edit_remote_label(entry: usize) {
         let text = text.trim();
         t.label = Some(if text.is_empty() { fallback.clone() } else { text.chars().take(LABEL_MAX).collect() });
         t.labels = show;
-        let charts = [widgets::Line(Kind::Cpu), widgets::Line(Kind::Mem), widgets::Line(Kind::Gpu)];
+        let charts = [widgets::Line(Kind::Cpu, false), widgets::Line(Kind::Mem, false), widgets::Line(Kind::Gpu, false)];
         let gap = t.s(6.0);
         let total: i32 = charts.iter().map(|wd| wd.width(c, &t, &sim.data)).sum::<i32>() + gap * (charts.len() as i32 - 1);
         let mut x = ((w - total) / 2).max(0);

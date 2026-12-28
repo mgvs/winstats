@@ -94,9 +94,14 @@ impl Theme {
 
     /// Vertical label of a widget: the machine's label for remote widgets, the module's otherwise.
     pub fn label(&self, k: Kind) -> String {
+        self.label_or(short_label(k))
+    }
+
+    /// The machine's label for remote widgets, `own` otherwise.
+    fn label_or(&self, own: &str) -> String {
         match &self.label {
             Some(l) if !l.is_empty() => l.chars().take(LABEL_MAX).collect::<String>().to_uppercase(),
-            _ => short_label(k).to_string(),
+            _ => own.to_string(),
         }
     }
 
@@ -208,6 +213,9 @@ pub const CATALOG: &[(Kind, &str, &str)] = &[
     (Kind::Cpu, "cpu_mini", "widget.mini"),
     (Kind::Gpu, "gpu", "widget.mini"),
     (Kind::Gpu, "gpu_line", "widget.line_chart"),
+    (Kind::Gpu, "vram", "widget.vram_mini"),
+    (Kind::Gpu, "vram_line", "widget.vram_chart"),
+    (Kind::Gpu, "vram_text", "widget.vram_text"),
     (Kind::Npu, "npu", "widget.mini"),
     (Kind::Npu, "npu_line", "widget.line_chart"),
     (Kind::Mem, "mem", "widget.mini"),
@@ -357,6 +365,10 @@ pub trait Widget {
     fn source(&self) -> Option<&str> {
         None
     }
+    /// tooltip text in place of the module name
+    fn tip(&self, _m: &MetricsData) -> Option<String> {
+        None
+    }
 }
 
 /// A widget of a remote machine: the same drawing, a different data source (picked by the caller).
@@ -378,6 +390,9 @@ impl Widget for Remote {
     fn source(&self) -> Option<&str> {
         Some(&self.key)
     }
+    fn tip(&self, m: &MetricsData) -> Option<String> {
+        self.inner.tip(m)
+    }
 }
 
 pub fn build(names: &[String]) -> Vec<Box<dyn Widget>> {
@@ -393,15 +408,18 @@ pub fn build(names: &[String]) -> Vec<Box<dyn Widget>> {
         }
         match n.as_str() {
             "cpu_bars" => out.push(Box::new(CpuBars)),
-            "cpu_line" => out.push(Box::new(Line(Kind::Cpu))),
-            "cpu_mini" => out.push(Box::new(Mini(Kind::Cpu))),
-            "gpu" => out.push(Box::new(Mini(Kind::Gpu))),
-            "gpu_line" => out.push(Box::new(Line(Kind::Gpu))),
-            "npu" => out.push(Box::new(Mini(Kind::Npu))),
-            "npu_line" => out.push(Box::new(Line(Kind::Npu))),
-            "mem" => out.push(Box::new(Mini(Kind::Mem))),
-            "mem_line" => out.push(Box::new(Line(Kind::Mem))),
-            "mem_text" => out.push(Box::new(MemText)),
+            "cpu_line" => out.push(Box::new(Line(Kind::Cpu, false))),
+            "cpu_mini" => out.push(Box::new(Mini(Kind::Cpu, false))),
+            "gpu" => out.push(Box::new(Mini(Kind::Gpu, false))),
+            "gpu_line" => out.push(Box::new(Line(Kind::Gpu, false))),
+            "vram" => out.push(Box::new(Mini(Kind::Gpu, true))),
+            "vram_line" => out.push(Box::new(Line(Kind::Gpu, true))),
+            "vram_text" => out.push(Box::new(MemText(true))),
+            "npu" => out.push(Box::new(Mini(Kind::Npu, false))),
+            "npu_line" => out.push(Box::new(Line(Kind::Npu, false))),
+            "mem" => out.push(Box::new(Mini(Kind::Mem, false))),
+            "mem_line" => out.push(Box::new(Line(Kind::Mem, false))),
+            "mem_text" => out.push(Box::new(MemText(false))),
             "disk" => out.push(Box::new(Speed(Kind::Disk))),
             "disk_chart" => out.push(Box::new(DualChart(Kind::Disk))),
             "net" => out.push(Box::new(Speed(Kind::Net))),
@@ -474,6 +492,25 @@ fn history(k: Kind, m: &MetricsData) -> Vec<f32> {
     }
 }
 
+/// Name in the label column of a module's widget, or of its video memory one.
+fn own_label(k: Kind, vram: bool) -> &'static str {
+    if vram { "VRM" } else { short_label(k) }
+}
+
+/// Dedicated video memory in use of the shown GPU, 0..1; None without a GPU or a known size.
+fn vram_value(m: &MetricsData) -> Option<f32> {
+    m.gpu.and(m.vram_history.back().copied()).filter(|_| m.vram_total > 0)
+}
+
+/// (used, total) of that memory in bytes.
+fn vram_bytes(m: &MetricsData) -> Option<(u64, u64)> {
+    vram_value(m).map(|v| ((v as f64 * m.vram_total as f64) as u64, m.vram_total))
+}
+
+fn vram_tip(m: &MetricsData) -> Option<String> {
+    vram_bytes(m).map(|(used, total)| format!("VRAM {} / {}", format_size(used), format_size(total)))
+}
+
 // ---------------------------------------------------------------- CPU bar chart
 
 pub struct CpuBars;
@@ -540,7 +577,8 @@ impl Widget for CpuBars {
 
 // ---------------------------------------------------------------- line chart (CPU / GPU / RAM)
 
-pub struct Line(pub Kind);
+/// History of a module's load, or with the flag of the GPU's video memory.
+pub struct Line(pub Kind, pub bool);
 
 impl Widget for Line {
     fn kind(&self) -> Kind {
@@ -551,19 +589,29 @@ impl Widget for Line {
     }
 
     fn draw(&self, c: &mut Canvas, x: i32, y: i32, t: &Theme, m: &MetricsData) {
-        draw_label(c, x, y, t, &t.label(self.0));
+        draw_label(c, x, y, t, &t.label_or(own_label(self.0, self.1)));
         let x = x + label_width(t);
         let w = t.s(t.chart_w);
         c.stroke_round_rect(x, y, w, t.inner_h, t.stroke());
-        let vals = history(self.0, m);
+        let vals: Vec<f32> = if self.1 { m.vram_history.iter().cloned().collect() } else { history(self.0, m) };
         let col = t.chart_color(self.0, vals.last().cloned().unwrap_or(0.0));
         c.line_chart(x + 1, y + 1, w - 2, t.inner_h - 2, &vals, col, col.alpha(0.35));
+    }
+    fn tip(&self, m: &MetricsData) -> Option<String> {
+        if self.1 { vram_tip(m) } else { None }
     }
 }
 
 // ---------------------------------------------------------------- Mini (label above value)
 
-pub struct Mini(pub Kind);
+/// A module's load in percent, or with the flag the GPU's video memory in use.
+pub struct Mini(pub Kind, pub bool);
+
+impl Mini {
+    fn value(&self, m: &MetricsData) -> Option<f32> {
+        if self.1 { vram_value(m) } else { value(self.0, m) }
+    }
+}
 
 fn pct_text(v: Option<f32>) -> String {
     match v {
@@ -577,8 +625,8 @@ impl Widget for Mini {
         self.0
     }
     fn width(&self, c: &mut Canvas, t: &Theme, m: &MetricsData) -> i32 {
-        let label = t.label(self.0);
-        let v = value(self.0, m);
+        let label = t.label_or(own_label(self.0, self.1));
+        let v = self.value(m);
         let lw = c.measure_text(&label, t.font(7.0, FW_NORMAL)).0;
         let vw = c.measure_text(&pct_text(v), t.font(10.0, FW_SEMIBOLD)).0;
         let reserve = c.measure_text("100%", t.font(10.0, FW_SEMIBOLD)).0;
@@ -586,8 +634,8 @@ impl Widget for Mini {
     }
 
     fn draw(&self, c: &mut Canvas, x: i32, y: i32, t: &Theme, m: &MetricsData) {
-        let label = t.label(self.0);
-        let v = value(self.0, m);
+        let label = t.label_or(own_label(self.0, self.1));
+        let v = self.value(m);
         let w = self.width(c, t, m);
         let lf = t.font(7.0, FW_NORMAL);
         let vf = t.font(10.0, FW_SEMIBOLD);
@@ -602,6 +650,9 @@ impl Widget for Mini {
             None => t.dim,
         };
         c.draw_text(&text, x + (w - vw) / 2, top + lh - t.s(2.0), vf, col);
+    }
+    fn tip(&self, m: &MetricsData) -> Option<String> {
+        if self.1 { vram_tip(m) } else { None }
     }
 }
 
@@ -748,37 +799,48 @@ impl Widget for Speed {
 
 // ---------------------------------------------------------------- Memory text (used over free)
 
-pub struct MemText;
+/// RAM used over free, or with the flag the GPU's video memory used over total.
+pub struct MemText(pub bool);
 
 impl MemText {
-    fn rows(m: &MetricsData) -> [String; 2] {
+    fn rows(&self, m: &MetricsData) -> [String; 2] {
+        if self.0 {
+            return vram_bytes(m).map_or_else(|| ["--".into(), "--".into()], |(used, total)| [format_size(used), format_size(total)]);
+        }
         [format_size(m.mem.used), format_size(m.mem.total.saturating_sub(m.mem.used))]
     }
 }
 
 impl Widget for MemText {
     fn kind(&self) -> Kind {
-        Kind::Mem
+        if self.0 { Kind::Gpu } else { Kind::Mem }
     }
     fn width(&self, c: &mut Canvas, t: &Theme, m: &MetricsData) -> i32 {
         let f = t.font(9.5, FW_SEMIBOLD);
         let reserve = c.measure_text(&format!("88.88 {}", crate::util::unit("gb")), f).0;
-        let cur = Self::rows(m).iter().map(|v| c.measure_text(v, f).0).max().unwrap_or(0);
+        let cur = self.rows(m).iter().map(|v| c.measure_text(v, f).0).max().unwrap_or(0);
         label_width(t) + reserve.max(cur)
     }
 
     fn draw(&self, c: &mut Canvas, x: i32, y: i32, t: &Theme, m: &MetricsData) {
-        draw_label(c, x, y, t, "RAM");
+        draw_label(c, x, y, t, &if self.0 { t.label_or("VRM") } else { "RAM".to_string() });
         let x = x + label_width(t);
         let f = t.font(9.5, FW_SEMIBOLD);
         let w = self.width(c, t, m) - label_width(t);
         let row_h = t.inner_h as f32 / 2.0;
-        for (i, v) in Self::rows(m).iter().enumerate() {
+        for (i, v) in self.rows(m).iter().enumerate() {
             let cy = y as f32 + row_h * i as f32 + row_h / 2.0;
             let (vw, vh) = c.measure_text(v, f);
-            let col = if i == 0 { t.value_color(Kind::Mem, m.mem.pct) } else { t.text };
+            let col = match (i, self.0) {
+                (0, false) => t.value_color(Kind::Mem, m.mem.pct),
+                (0, true) => vram_value(m).map_or(t.dim, |v| t.value_color(Kind::Gpu, v)),
+                _ => t.text,
+            };
             c.draw_text(v, x + (w - vw), (cy - vh as f32 / 2.0).round() as i32, f, col);
         }
+    }
+    fn tip(&self, m: &MetricsData) -> Option<String> {
+        if self.0 { vram_tip(m) } else { None }
     }
 }
 

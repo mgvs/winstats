@@ -289,7 +289,7 @@ impl Config {
         }
         match toml::to_string_pretty(self) {
             Ok(s) => {
-                let header = "# winstats configuration\n# widgets: cpu_bars, cpu_line, cpu_mini, gpu, gpu_line, npu, npu_line, mem,\n#          mem_line, disk, disk_chart, net, net_chart, battery\n\n";
+                let header = "# winstats configuration\n# widgets: cpu_bars, cpu_line, cpu_mini, gpu, gpu_line, vram, vram_line,\n#          vram_text, npu, npu_line, mem, mem_line, disk, disk_chart, net,\n#          net_chart, battery\n\n";
                 if let Err(e) = std::fs::write(&path, format!("{header}{s}")) {
                     crate::log!("config save failed: {e}");
                 }
