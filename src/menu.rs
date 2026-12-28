@@ -27,10 +27,13 @@ struct Track {
     swallow_up: bool,
 }
 
+/// Swatches made so far, keyed by colour, size and shape: an unchanged one keeps its handle.
+type Swatches = Vec<((u8, u8, u8, i32, bool), HBITMAP)>;
+
 thread_local! {
     static TRACK: RefCell<Option<Track>> = const { RefCell::new(None) };
     /// swatches created while a menu is up; released after it closes
-    static BITMAPS: RefCell<Vec<HBITMAP>> = const { RefCell::new(Vec::new()) };
+    static BITMAPS: RefCell<Swatches> = const { RefCell::new(Vec::new()) };
 }
 
 /// Height of the check-mark cell for `dpi`, the size a swatch should have.
@@ -59,6 +62,10 @@ pub fn dot(c: Color, dpi: u32) -> Option<HBITMAP> {
 
 fn mark(c: Color, dpi: u32, round: bool) -> Option<HBITMAP> {
     let s = check_size(dpi);
+    let key = (c.r, c.g, c.b, s, round);
+    if let Some(hbm) = BITMAPS.with(|b| b.borrow().iter().find(|(k, _)| *k == key).map(|(_, h)| *h)) {
+        return Some(hbm);
+    }
     let bmi = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
             biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
@@ -120,7 +127,7 @@ fn mark(c: Color, dpi: u32, round: bool) -> Option<HBITMAP> {
             px[(y * s + x) as usize] = (a << 24) | (ch(c.r, rim.r) << 16) | (ch(c.g, rim.g) << 8) | ch(c.b, rim.b);
         }
     }
-    BITMAPS.with(|b| b.borrow_mut().push(hbm));
+    BITMAPS.with(|b| b.borrow_mut().push((key, hbm)));
     Some(hbm)
 }
 
@@ -133,7 +140,7 @@ pub unsafe fn set_item_bitmap(menu: HMENU, pos: u32, bmp: HBITMAP) {
 /// Release every swatch made since the last call. Only after the menu is destroyed.
 pub fn free_bitmaps() {
     BITMAPS.with(|b| {
-        for hbm in b.borrow_mut().drain(..) {
+        for (_, hbm) in b.borrow_mut().drain(..) {
             unsafe {
                 let _ = DeleteObject(hbm);
             }
@@ -232,8 +239,8 @@ unsafe extern "system" fn redraw_menu_window(hwnd: HWND, _: LPARAM) -> BOOL {
     TRUE
 }
 
-/// Copy check state, title and swatch of every item from `src` onto the matching item of
-/// `dst`, recursing into submenus. Items are matched by position and command id; where the
+/// Copy check state, title and swatch of every changed item from `src` onto the matching item
+/// of `dst`, recursing into submenus. Items are matched by position and command id; where the
 /// two trees differ the item is left alone.
 unsafe fn sync_tree(dst: HMENU, src: HMENU) {
     let n = unsafe { GetMenuItemCount(dst).min(GetMenuItemCount(src)) };
@@ -251,10 +258,18 @@ unsafe fn sync_tree(dst: HMENU, src: HMENU) {
         if unsafe { GetMenuItemInfoW(src, i as u32, TRUE, &mut info) }.is_err() {
             continue;
         }
-        // keep the highlight where the open menu has it
-        let hilite = unsafe { GetMenuState(dst, i as u32, MF_BYPOSITION) } & MF_HILITE.0;
-        let mut buf = [0u16; 256];
+        let mut old = info;
+        if unsafe { GetMenuItemInfoW(dst, i as u32, TRUE, &mut old) }.is_err() {
+            continue;
+        }
+        let (mut buf, mut cur) = ([0u16; 256], [0u16; 256]);
         let len = unsafe { GetMenuStringW(src, i as u32, Some(&mut buf), MF_BYPOSITION) };
+        unsafe { GetMenuStringW(dst, i as u32, Some(&mut cur), MF_BYPOSITION) };
+        // keep the highlight where the open menu has it
+        let hilite = old.fState.0 & MFS_HILITE.0;
+        if info.fState.0 & !MFS_HILITE.0 == old.fState.0 & !MFS_HILITE.0 && info.hbmpItem == old.hbmpItem && buf == cur {
+            continue;
+        }
         let mut set = MENUITEMINFOW {
             cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
             fMask: MIIM_STATE | MIIM_BITMAP,
