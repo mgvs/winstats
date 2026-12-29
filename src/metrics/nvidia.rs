@@ -60,6 +60,7 @@ struct Nvml {
     temp: Option<FnKindU32>,
     clock: Option<FnKindU32>,
     max_clock: Option<FnKindU32>,
+    shutdown: Option<Fn0>,
     /// (PCI bus, device handle)
     devices: Vec<(u32, Device)>,
 }
@@ -166,6 +167,7 @@ impl Nvml {
                 temp: sym(lib, b"nvmlDeviceGetTemperature\0"),
                 clock: sym(lib, b"nvmlDeviceGetClockInfo\0"),
                 max_clock: sym(lib, b"nvmlDeviceGetMaxClockInfo\0"),
+                shutdown: sym(lib, b"nvmlShutdown\0"),
                 devices,
             })
         }
@@ -213,6 +215,15 @@ impl Nvml {
         if p.mem_mhz.is_none() {
             p.mem_mhz = kind(self.clock, NVML_CLOCK_MEM).filter(valid);
             p.mem_max_mhz = kind(self.max_clock, NVML_CLOCK_MEM).filter(valid);
+        }
+    }
+}
+
+impl Drop for Nvml {
+    /// NVML lists the cards at its first init: closed, the next one sees a card plugged in since.
+    fn drop(&mut self) {
+        if let Some(f) = self.shutdown {
+            unsafe { f() };
         }
     }
 }

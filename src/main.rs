@@ -2993,7 +2993,10 @@ impl App {
             }
             popup::Action::SelectGpu(name) => {
                 // the chosen adapter alone: the popup, the load and the widget follow it
-                self.cfg.gpu_disabled = self.metrics.gpu_adapters.iter().map(|a| a.name.clone()).filter(|n| *n != name).collect();
+                // an external card that is away now stays as it was
+                let here: Vec<String> = self.metrics.gpu_adapters.iter().map(|a| a.name.clone()).collect();
+                self.cfg.gpu_disabled.retain(|n| !here.contains(n));
+                self.cfg.gpu_disabled.extend(here.into_iter().filter(|n| *n != name));
                 self.metrics.set_gpu_disabled(&self.cfg.gpu_disabled);
             }
             _ => return,

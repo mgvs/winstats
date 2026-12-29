@@ -109,6 +109,7 @@ const ODN_HOTSPOT: i32 = 7;
 
 type MallocCb = unsafe extern "system" fn(i32) -> *mut core::ffi::c_void;
 type FnCreate = unsafe extern "C" fn(MallocCb, i32, *mut Context) -> i32;
+type FnDestroy = unsafe extern "C" fn(Context) -> i32;
 type FnCount = unsafe extern "C" fn(Context, *mut i32) -> i32;
 type FnInfo = unsafe extern "C" fn(Context, *mut AdapterInfo, i32) -> i32;
 type FnCaps = unsafe extern "C" fn(Context, i32, *mut i32, *mut i32, *mut i32) -> i32;
@@ -187,6 +188,7 @@ unsafe extern "system" fn adl_malloc(size: i32) -> *mut core::ffi::c_void {
 
 pub struct Amd {
     ctx: Context,
+    destroy: Option<FnDestroy>,
     temp5: Option<FnTemp5>,
     activity: Option<FnActivity>,
     fan5: Option<FnFan5>,
@@ -204,6 +206,14 @@ pub struct Amd {
 // The context is made with ADL_THREADING_LOCKED (the 1 passed to ADL2_Main_Control_Create):
 // ADL serialises the calls itself, so the handle may move to another thread.
 unsafe impl Send for Amd {}
+
+impl Drop for Amd {
+    fn drop(&mut self) {
+        if let Some(f) = self.destroy {
+            unsafe { f(self.ctx) };
+        }
+    }
+}
 
 unsafe fn sym<T: Copy>(lib: HMODULE, name: &[u8]) -> Option<T> {
     let f = windows::Win32::System::LibraryLoader::GetProcAddress(lib, PCSTR(name.as_ptr()))?;
@@ -265,6 +275,7 @@ impl Amd {
             }
             Some(Self {
                 ctx,
+                destroy: sym(lib, b"ADL2_Main_Control_Destroy\0"),
                 temp5: sym(lib, b"ADL2_Overdrive5_Temperature_Get\0"),
                 activity: sym(lib, b"ADL2_Overdrive5_CurrentActivity_Get\0"),
                 fan5: sym(lib, b"ADL2_Overdrive5_FanSpeed_Get\0"),

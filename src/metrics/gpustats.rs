@@ -148,6 +148,8 @@ struct Shared {
     /// processes to read (GPU popup open); empty: adapters only
     pids: Vec<u32>,
     by_pid: HashMap<(u32, u64), f32>,
+    /// the adapters to read from now on, when they changed
+    luids: Option<Vec<u64>>,
 }
 
 /// The queries take tens to hundreds of ms (a sleeping Optimus GPU answers slowly): they run on
@@ -161,6 +163,10 @@ impl GpuStatsWorker {
         let st = std::sync::Arc::new(std::sync::Mutex::new(Shared::default()));
         let shared = st.clone();
         let _ = std::thread::Builder::new().name("gpu-load".into()).spawn(move || loop {
+            let changed = shared.lock().unwrap().luids.take();
+            if let Some(new) = changed.and_then(|l| GpuStats::new(&l)) {
+                stats = new;
+            }
             let loads = stats.loads();
             let pids = {
                 let mut s = shared.lock().unwrap();
@@ -177,6 +183,11 @@ impl GpuStatsWorker {
             std::thread::sleep(std::time::Duration::from_secs(1));
         });
         Self { st }
+    }
+
+    /// The graphics adapters changed.
+    pub fn set_adapters(&self, luids: Vec<u64>) {
+        self.st.lock().unwrap().luids = Some(luids);
     }
 
     /// Load per adapter LUID from the last read.
