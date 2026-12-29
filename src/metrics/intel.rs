@@ -134,14 +134,25 @@ impl Item {
 }
 
 type FnInit = unsafe extern "C" fn(*mut InitArgs, *mut Handle) -> i32;
+type FnClose = unsafe extern "C" fn(Handle) -> i32;
 type FnEnum = unsafe extern "C" fn(Handle, *mut u32, *mut Handle) -> i32;
 type FnProps = unsafe extern "C" fn(Handle, *mut AdapterProps) -> i32;
 type FnTelemetry = unsafe extern "C" fn(Handle, *mut Telemetry) -> i32;
 
 pub struct Intel {
+    api: Handle,
+    close: Option<FnClose>,
     telemetry: FnTelemetry,
     /// (adapter LUID, device handle, last (timestamp s, energy J))
     devices: Vec<(u64, Handle, Option<(f64, f64)>)>,
+}
+
+impl Drop for Intel {
+    fn drop(&mut self) {
+        if let Some(f) = self.close {
+            unsafe { f(self.api) };
+        }
+    }
 }
 
 unsafe fn sym<T: Copy>(lib: HMODULE, name: &[u8]) -> Option<T> {
@@ -186,7 +197,7 @@ impl Intel {
             if devices.is_empty() {
                 return None;
             }
-            Some(Self { telemetry, devices })
+            Some(Self { api, close: sym(lib, b"ctlClose\0"), telemetry, devices })
         }
     }
 

@@ -285,6 +285,8 @@ pub struct Metrics {
     net: net::Net,
     pdh: Option<pdh::Pdh>,
     gpu_dev: gpu::Gpu,
+    /// the adapters switched off (config `gpu_disabled`), for when the list changes
+    gpu_disabled: Vec<String>,
     /// GPU load from D3DKMT statistics where the GPU Engine counters are missing (Windows 7)
     gpu_stats: Option<gpustats::GpuStatsWorker>,
     procs: processes::Processes,
@@ -396,6 +398,7 @@ impl Metrics {
             net: net::Net::new(net_disabled),
             pdh,
             gpu_dev,
+            gpu_disabled: Vec::new(),
             gpu_stats,
             procs: processes::Processes::new(cores, top_n),
             disk_letter: disk_letter.to_string(),
@@ -443,7 +446,32 @@ impl Metrics {
     }
 
     pub fn set_gpu_disabled(&mut self, disabled: &[String]) {
+        self.gpu_disabled = disabled.to_vec();
         self.gpu_dev.set_disabled(disabled);
+        self.show_gpus();
+    }
+
+    /// A graphics card came, went, or came back after a driver update: `moved` is what
+    /// `Gpu::rescan` found.
+    fn gpus_changed(&mut self, moved: Vec<(u64, u64)>) {
+        for h in [&mut self.gpu_histories, &mut self.vram_histories] {
+            for (old, new) in &moved {
+                if let Some(past) = h.remove(old) {
+                    h.insert(*new, past);
+                }
+            }
+            h.retain(|l, _| self.gpu_dev.adapters.iter().any(|a| a.luid == *l));
+        }
+        if let Some(st) = &self.gpu_stats {
+            st.set_adapters(self.gpu_dev.all_luids());
+        }
+        let names: Vec<&str> = self.gpu_dev.adapters.iter().map(|a| a.name.as_str()).collect();
+        crate::log!("graphics adapters changed: {names:?}, shown: {}", self.gpu_dev.name);
+        self.show_gpus();
+    }
+
+    /// Hand the adapters and the chosen one to the data.
+    fn show_gpus(&mut self) {
         let d = &mut self.data;
         d.gpu_name = self.gpu_dev.name.clone();
         d.gpu_adapters = self.gpu_dev.adapters.clone();
@@ -628,6 +656,9 @@ impl Metrics {
     }
 
     pub fn update(&mut self, details: bool) {
+        if let Some(moved) = self.gpu_dev.rescan(&self.gpu_disabled) {
+            self.gpus_changed(moved);
+        }
         // screen timeouts and GPU power states: only while the battery popup shows them, read on
         // the controls thread; only the first tick after opening reads here
         self.controls.set_active(self.control_details, 1000);
@@ -831,4 +862,28 @@ pub fn push<T>(q: &mut VecDeque<T>, v: T) {
         q.pop_front();
     }
     q.push_back(v);
+}
+
+#[cfg(test)]
+mod gpu_list_tests {
+    /// `cargo test watch_adapters -- --ignored --nocapture`: plug a card in or out, or disable
+    /// and enable it in Device Manager, within a minute (PROBE_SECS). Prints every change.
+    #[test]
+    #[ignore]
+    fn watch_adapters() {
+        let mut m = super::Metrics::new("C:", 5, &[], &[]);
+        m.gpu_details = true;
+        let secs: u32 = std::env::var("PROBE_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(60);
+        let mut last = String::new();
+        for i in 0..secs {
+            m.update(true);
+            let list: Vec<String> = m.gpu_adapters.iter().map(|a| format!("{:#x} {} ({})", a.luid, a.name, a.driver)).collect();
+            let now = format!("{list:?}, shown: {}, {:?} \u{b0}C, fans {:?}", m.gpu_name, m.gpu_perf.temp, m.gpu_perf.fans.as_slice());
+            if now != last {
+                println!("{i} s, history {}: {now}", m.gpu_history.len());
+                last = now;
+            }
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        }
+    }
 }

@@ -86,6 +86,36 @@ pub fn is_virtual(a: &AdapterInfo) -> bool {
     a.vendor_id == 0x1414 || a.name.to_lowercase().contains("virtual") || a.name.contains("Basic Render")
 }
 
+/// D3DKMT_ADAPTERTYPE bits
+const TYPE_SOFTWARE: u32 = 1 << 2;
+const TYPE_INDIRECT_DISPLAY: u32 = 1 << 6;
+
+/// The adapters that are graphics chips: remote, streaming and USB displays go by what the kernel
+/// says of them (`kind`, the D3DKMT_ADAPTERTYPE bits) or else by name. A machine with nothing
+/// else, such as a virtual one, keeps them all.
+pub fn without_virtual(adapters: &[AdapterInfo], kind: &dyn Fn(u64) -> Option<u32>) -> Vec<usize> {
+    let real = |a: &AdapterInfo| !is_virtual(a) && kind(a.luid).map_or(true, |t| t & (TYPE_SOFTWARE | TYPE_INDIRECT_DISPLAY) == 0);
+    let out: Vec<usize> = (0..adapters.len()).filter(|&i| real(&adapters[i])).collect();
+    if out.is_empty() {
+        return (0..adapters.len()).collect();
+    }
+    out
+}
+
+/// (old LUID, new LUID) of the cards that left the list and came back under another LUID.
+pub fn successors(old: &[AdapterInfo], new: &[AdapterInfo]) -> Vec<(u64, u64)> {
+    let mut out: Vec<(u64, u64)> = Vec::new();
+    for o in old.iter().filter(|o| !new.iter().any(|n| n.luid == o.luid)) {
+        let back = new.iter().find(|n| {
+            n.vendor_id == o.vendor_id && n.device_id == o.device_id && !old.iter().any(|x| x.luid == n.luid) && !out.iter().any(|x| x.1 == n.luid)
+        });
+        if let Some(n) = back {
+            out.push((o.luid, n.luid));
+        }
+    }
+    out
+}
+
 /// Power state (0..3 for D0..D3) of each display device as (vendor, device) from Windows' own
 /// device data: asks the driver stack nothing, so a sleeping GPU stays asleep.
 pub fn power_states() -> Vec<(u32, u32, u8)> {
@@ -245,7 +275,17 @@ impl AdapterInfo {
     }
 }
 
+/// What one look at DXGI gives (see `Gpu`).
+struct List {
+    adapters: Vec<AdapterInfo>,
+    handles: Vec<Option<IDXGIAdapter3>>,
+    alias: Vec<(u64, u64)>,
+}
+
 pub struct Gpu {
+    /// the DXGI list the adapters came from: it knows when it is out of date
+    factory: Option<IDXGIFactory1>,
+    scanned: Option<std::time::Instant>,
     /// DXGI handle of each entry in `adapters`, for the VRAM usage of the primary one
     handles: Vec<Option<IDXGIAdapter3>>,
     /// (LUID of a listed adapter, LUID of its repeat): the counters of both count for it
@@ -269,10 +309,59 @@ pub struct Gpu {
 }
 
 impl Gpu {
-   pub fn new(disabled: &[String]) -> Self {
-        let mut g = Self { handles: Vec::new(), alias: Vec::new(), primary: None, worker: None, amd: None, hw_loads: Vec::new(), resident: Default::default(), name: String::new(), vram_total: 0, vram_used: 0, vram_budget: 0, adapters: Vec::new() };
+    pub fn new(disabled: &[String]) -> Self {
+        let mut g = Self { factory: None, scanned: None, handles: Vec::new(), alias: Vec::new(), primary: None, worker: None, amd: None, hw_loads: Vec::new(), resident: Default::default(), name: String::new(), vram_total: 0, vram_used: 0, vram_budget: 0, adapters: Vec::new() };
+        if let Some(l) = g.scan() {
+            (g.adapters, g.handles, g.alias) = (l.adapters, l.handles, l.alias);
+        }
+        g.set_disabled(disabled);
+        g
+    }
+
+    /// Follow the machine: an external card plugged in or taken out, a driver restarted or
+    /// updated (the same card comes back under another LUID). Every tick may call this: DXGI
+    /// itself says when its list is out of date, and only then is it read again. None: nothing
+    /// changed; otherwise the (old LUID, new LUID) of the cards that came back.
+    pub fn rescan(&mut self, disabled: &[String]) -> Option<Vec<(u64, u64)>> {
+        if self.factory.as_ref().map_or(false, |f| unsafe { f.IsCurrent() }.as_bool()) {
+            return None;
+        }
+        // display changes come in bursts
+        if self.scanned.map_or(false, |t| t.elapsed().as_secs() < 2) {
+            return None;
+        }
+        let list = self.scan()?;
+        // a driver on its way back leaves the list empty for a moment
+        if list.adapters.is_empty() {
+            return None;
+        }
+        let luids = |a: &[AdapterInfo], x: &[(u64, u64)]| {
+            let mut v: Vec<u64> = a.iter().map(|a| a.luid).chain(x.iter().map(|x| x.1)).collect();
+            v.sort_unstable();
+            v
+        };
+        if luids(&list.adapters, &list.alias) == luids(&self.adapters, &self.alias) {
+            return None;
+        }
+        let moved = successors(&self.adapters, &list.adapters);
+        (self.adapters, self.handles, self.alias) = (list.adapters, list.handles, list.alias);
+        // the driver libraries listed the cards when they were opened: open them again
+        self.amd = None;
+        let all = self.all_luids();
+        if let Some(w) = &self.worker {
+            w.st.0.lock().unwrap().luids = Some(all);
+        }
+        self.pick(disabled);
+        Some(moved)
+    }
+
+    /// The graphics adapters DXGI lists now, without virtual ones and repeats. What is known
+    /// about an adapter that is still there is kept, and its driver is not asked again.
+    fn scan(&mut self) -> Option<List> {
+        self.scanned = Some(std::time::Instant::now());
+        let mut found: Vec<(AdapterInfo, IDXGIAdapter1)> = Vec::new();
         unsafe {
-            let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else { return g };
+            let factory = CreateDXGIFactory1::<IDXGIFactory1>().ok()?;
             let mut i = 0;
             while let Ok(a) = factory.EnumAdapters1(i) {
                 i += 1;
@@ -283,20 +372,13 @@ impl Gpu {
                 let raw = String::from_utf16_lossy(&desc.Description);
                 // Windows 7 AMD drivers append "   \Registry\Machine\..." after the name
                 let name = raw.split(['\0', '\\']).next().unwrap_or("").trim().to_string();
-                let driver = a
-                    .CheckInterfaceSupport(&IDXGIDevice::IID)
-                    .map(|v| {
-                        let v = v as u64;
-                        format!("{}.{}.{}.{}", (v >> 48) & 0xFFFF, (v >> 32) & 0xFFFF, (v >> 16) & 0xFFFF, v & 0xFFFF)
-                    })
-                    .unwrap_or_default();
                 let luid = (desc.AdapterLuid.HighPart as u32 as u64) << 32 | desc.AdapterLuid.LowPart as u64;
-                g.adapters.push(AdapterInfo {
+                let info = AdapterInfo {
                     name,
                     vendor_id: desc.VendorId,
                     device_id: desc.DeviceId,
                     dedicated: desc.DedicatedVideoMemory as u64,
-                    driver,
+                    driver: String::new(),
                     luid,
                     enabled: true,
                     load: None,
@@ -304,34 +386,41 @@ impl Gpu {
                     dedicated_used: None,
                     shared_used: None,
                     d_state: None,
-                });
-                g.handles.push(a.cast::<IDXGIAdapter3>().ok());
+                };
+                found.push((info, a));
             }
+            self.factory = Some(factory);
         }
-        g.merge_twins();
-        g.set_disabled(disabled);
-        g
-    }
-
-    /// One row per chip: a repeated entry is dropped and its LUID kept as an alias.
-    fn merge_twins(&mut self) {
-        let a = &self.adapters;
-        let same = |i: usize, k: usize| a[i].vendor_id == a[k].vendor_id && a[i].device_id == a[k].device_id;
-        let cand: Vec<u64> = (0..a.len()).filter(|&i| (0..a.len()).any(|k| k != i && same(i, k))).map(|i| a[i].luid).collect();
-        if cand.is_empty() {
-            return;
+        let mut alias = Vec::new();
+        if found.len() > 1 {
+            // kernel adapter handles for the type and the bus number only; closed again on drop
+            let infos: Vec<AdapterInfo> = found.iter().map(|f| f.0.clone()).collect();
+            let kmt = super::gpuperf::GpuPerf::new(&infos.iter().map(|a| a.luid).collect::<Vec<_>>());
+            let real = without_virtual(&infos, &|l| kmt.as_ref().and_then(|p| p.adapter_type(l)));
+            let infos: Vec<AdapterInfo> = real.iter().map(|&i| infos[i].clone()).collect();
+            // one row per chip: a repeated entry is dropped and its LUID kept as an alias
+            let tw = twins(&infos, &|l| kmt.as_ref().and_then(|p| p.bus(l)));
+            alias = tw.iter().enumerate().filter_map(|(i, t)| Some((infos[(*t)?].luid, infos[i].luid))).collect();
+            let keep: Vec<u64> = infos.iter().zip(&tw).filter(|(_, t)| t.is_none()).map(|(a, _)| a.luid).collect();
+            found.retain(|f| keep.contains(&f.0.luid));
         }
-        // kernel adapter handles for the bus numbers only; closed again on drop
-        let kmt = super::gpuperf::GpuPerf::new(&cand);
-        let tw = twins(a, &|l| kmt.as_ref().and_then(|p| p.bus(l)));
-        drop(kmt);
-        for i in (0..tw.len()).rev() {
-            if let Some(k) = tw[i] {
-                self.alias.push((self.adapters[k].luid, self.adapters[i].luid));
-                self.adapters.remove(i);
-                self.handles.remove(i);
+        let mut list = List { adapters: Vec::new(), handles: Vec::new(), alias };
+        for (mut info, a) in found {
+            match self.adapters.iter().find(|o| o.luid == info.luid) {
+                Some(old) => info = old.clone(),
+                None => {
+                    info.driver = unsafe { a.CheckInterfaceSupport(&IDXGIDevice::IID) }
+                        .map(|v| {
+                            let v = v as u64;
+                            format!("{}.{}.{}.{}", (v >> 48) & 0xFFFF, (v >> 32) & 0xFFFF, (v >> 16) & 0xFFFF, v & 0xFFFF)
+                        })
+                        .unwrap_or_default();
+                }
             }
+            list.adapters.push(info);
+            list.handles.push(a.cast::<IDXGIAdapter3>().ok());
         }
+        Some(list)
     }
 
     /// Every LUID, repeats included (for the counter sources).
@@ -346,6 +435,12 @@ impl Gpu {
 
     /// Switch adapters off by name (at least one stays on) and pick the primary among the rest.
     pub fn set_disabled(&mut self, disabled: &[String]) {
+        self.pick(disabled);
+        self.update();
+    }
+
+    /// `set_disabled` without asking DXGI for the memory in use, which wakes a sleeping GPU.
+    fn pick(&mut self, disabled: &[String]) {
         for a in self.adapters.iter_mut() {
             a.enabled = !disabled.contains(&a.name);
         }
@@ -365,7 +460,6 @@ impl Gpu {
         self.vram_total = p.map(|a| a.dedicated).unwrap_or(0);
         self.vram_used = 0;
         self.vram_budget = 0;
-        self.update();
     }
 
     /// The adapter the widgets describe.
@@ -525,6 +619,8 @@ struct SensorState {
     want: Option<Target>,
     /// LUID and the last reading
     result: Option<(u64, super::gpuperf::Perf)>,
+    /// the adapters changed: open everything again for these
+    luids: Option<Vec<u64>>,
 }
 
 struct SensorWorker {
@@ -544,19 +640,25 @@ impl SensorWorker {
 /// The libraries are loaded here on first use and stay on this thread.
 fn sensor_loop(st: std::sync::Arc<(std::sync::Mutex<SensorState>, std::sync::Condvar)>, luids: Vec<u64>) {
     // WINSTATS_WIN7_GPU: no D3DKMT perf data, as on Windows 7 (testing)
-    let mut sensors = if std::env::var_os("WINSTATS_WIN7_GPU").is_some() { None } else { super::gpuperf::GpuPerf::new(&luids) };
+    let open = |luids: &[u64]| if std::env::var_os("WINSTATS_WIN7_GPU").is_some() { None } else { super::gpuperf::GpuPerf::new(luids) };
+    let mut sensors = open(&luids);
     let mut nvidia: Option<Option<super::nvidia::Nvidia>> = None;
     let mut intel: Option<Option<super::intel::Intel>> = None;
     let mut amd: Option<Option<super::amd::Amd>> = None;
     let (m, cv) = &*st;
     loop {
-        let target = {
+        let (target, changed) = {
             let mut s = m.lock().unwrap();
             while s.want.is_none() {
                 s = cv.wait(s).unwrap();
             }
-            s.want.clone().unwrap()
+            (s.want.clone().unwrap(), s.luids.take())
         };
+        if let Some(luids) = changed {
+            // closed first: a library lists the cards when it is opened
+            (nvidia, intel, amd) = (None, None, None);
+            sensors = open(&luids);
+        }
         let luid = target.luid;
         let mut perf = sensors.as_mut().map(|t| t.read(luid)).unwrap_or_default();
         let bus = sensors.as_ref().and_then(|t| t.bus(luid));
@@ -613,6 +715,33 @@ mod power_state_tests {
         // an Intel Arc card next to Intel graphics: another device ID, so a card
         let c = [ad("Intel(R) Graphics", 0x8086, 0x7d55, 128 << 20, 1), ad("Intel(R) Arc(TM) A770M", 0x8086, 0x5690, 16 << 30, 2)];
         assert_eq!(super::discrete_indices(&c, cpu), vec![1]);
+    }
+
+    #[test]
+    fn virtual_displays_are_left_out() {
+        let real = ad("NVIDIA GeForce RTX 4070", 0x10de, 0x2786, 12 << 30, 1);
+        // a streaming display named like anything else: only the kernel knows
+        let a = [real.clone(), ad("Streamer Display", 0x1ab4, 1, 0, 2), ad("Some Virtual Monitor", 0x1ab4, 2, 0, 3)];
+        assert_eq!(super::without_virtual(&a, &|l| Some(if l == 2 { 1 << 6 | 2 } else { 3 })), vec![0]);
+        // no kernel answer (Windows 7): by name
+        assert_eq!(super::without_virtual(&a, &|_| None), vec![0, 1]);
+        // a virtual machine has nothing else
+        let vm = [ad("VirtualBox Graphics Adapter", 0x80ee, 0xbeef, 0, 1)];
+        assert_eq!(super::without_virtual(&vm, &|_| Some(1 << 2)), vec![0]);
+    }
+
+    #[test]
+    fn a_card_that_comes_back_keeps_its_past() {
+        let igpu = ad("Intel(R) UHD Graphics", 0x8086, 0xa788, 128 << 20, 1);
+        let card = |l| ad("NVIDIA GeForce RTX 4090", 0x10de, 0x2684, 24 << 30, l);
+        // its driver was updated
+        assert_eq!(super::successors(&[igpu.clone(), card(2)], &[igpu.clone(), card(7)]), vec![(2, 7)]);
+        // plugged in, taken out
+        assert!(super::successors(&[igpu.clone()], &[igpu.clone(), card(2)]).is_empty());
+        assert!(super::successors(&[igpu.clone(), card(2)], &[igpu.clone()]).is_empty());
+        // two alike: one each; a second one plugged in is not the first
+        assert_eq!(super::successors(&[card(2), card(3)], &[card(5), card(6)]), vec![(2, 5), (3, 6)]);
+        assert!(super::successors(&[card(2)], &[card(2), card(3)]).is_empty());
     }
 
     #[test]

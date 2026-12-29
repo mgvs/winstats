@@ -10,6 +10,7 @@ use windows::core::{s, w};
 
 /// KMTQUERYADAPTERINFOTYPE values
 const KMTQAITYPE_ADAPTERADDRESS: i32 = 6;
+const KMTQAITYPE_ADAPTERTYPE: i32 = 15;
 const KMTQAITYPE_NODEPERFDATA: i32 = 61;
 const KMTQAITYPE_ADAPTERPERFDATA: i32 = 62;
 
@@ -227,6 +228,13 @@ impl GpuPerf {
         let &(_, adapter) = self.handles.iter().find(|h| h.0 == luid)?;
         let mut a = [0u32; 3];
         self.query(adapter, KMTQAITYPE_ADAPTERADDRESS, &mut a).then_some(a[0])
+    }
+
+    /// D3DKMT_ADAPTERTYPE bits of the adapter with this LUID.
+    pub fn adapter_type(&self, luid: u64) -> Option<u32> {
+        let &(_, adapter) = self.handles.iter().find(|h| h.0 == luid)?;
+        let mut t = 0u32;
+        self.query(adapter, KMTQAITYPE_ADAPTERTYPE, &mut t).then_some(t)
     }
 
     /// Sensors of the adapter with this LUID; implausible values (no sensor reads as 0) are None.
