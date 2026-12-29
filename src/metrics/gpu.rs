@@ -782,25 +782,6 @@ mod power_state_tests {
         }
     }
 
-    /// `cargo test watch_adapters -- --ignored --nocapture`: plug a card in or out, or restart
-    /// its driver, within a minute (PROBE_SECS).
-    #[test]
-    #[ignore]
-    fn watch_adapters() {
-        let mut g = super::Gpu::new(&[]);
-        let show = |g: &super::Gpu| g.adapters.iter().map(|a| format!("{:#x} {}", a.luid, a.name)).collect::<Vec<_>>();
-        println!("{:?}", show(&g));
-        let secs: u32 = std::env::var("PROBE_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(60);
-        for _ in 0..secs {
-            std::thread::sleep(std::time::Duration::from_secs(1));
-            let t = std::time::Instant::now();
-            let r = g.rescan(&[]);
-            if t.elapsed().as_millis() > 5 || r.is_some() {
-                println!("{} ms, moved {r:?}: {:?}", t.elapsed().as_millis(), show(&g));
-            }
-        }
-    }
-
     #[test]
     #[ignore]
     fn print_power_states() {

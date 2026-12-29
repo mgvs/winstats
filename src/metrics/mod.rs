@@ -863,3 +863,27 @@ pub fn push<T>(q: &mut VecDeque<T>, v: T) {
     }
     q.push_back(v);
 }
+
+#[cfg(test)]
+mod gpu_list_tests {
+    /// `cargo test watch_adapters -- --ignored --nocapture`: plug a card in or out, or disable
+    /// and enable it in Device Manager, within a minute (PROBE_SECS). Prints every change.
+    #[test]
+    #[ignore]
+    fn watch_adapters() {
+        let mut m = super::Metrics::new("C:", 5, &[], &[]);
+        m.gpu_details = true;
+        let secs: u32 = std::env::var("PROBE_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(60);
+        let mut last = String::new();
+        for i in 0..secs {
+            m.update(true);
+            let list: Vec<String> = m.gpu_adapters.iter().map(|a| format!("{:#x} {} ({})", a.luid, a.name, a.driver)).collect();
+            let now = format!("{list:?}, shown: {}, {:?} \u{b0}C, fans {:?}", m.gpu_name, m.gpu_perf.temp, m.gpu_perf.fans.as_slice());
+            if now != last {
+                println!("{i} s, history {}: {now}", m.gpu_history.len());
+                last = now;
+            }
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        }
+    }
+}
