@@ -276,6 +276,10 @@ impl Canvas {
         let depth = |v: f32| v.clamp(0.0, 1.0) * (h as f32 - width);
         let edge = |v: f32| if down { top + depth(v) } else { bottom - depth(v) };
         if fill_alpha > 0.0 {
+            // the fade runs from the highest point to the base, the same in every column: from
+            // each column's own top the slopes would show as stripes
+            let peak = edge(cols.iter().fold(0.0f32, |a, b| a.max(*b)));
+            let span = if down { peak - top } else { bottom - peak }.max(1.0);
             for (i, v) in cols.iter().enumerate() {
                 let cx = x0 + i as i32;
                 let (from, to) = if down { (top, edge(*v)) } else { (edge(*v), bottom) };
@@ -284,10 +288,9 @@ impl Canvas {
                 }
                 for yy in (from.floor() as i32).max(y)..(to.ceil() as i32).min(y + h) {
                     let cov = ((yy as f32 + 1.0).min(to) - (yy as f32).max(from)).clamp(0.0, 1.0);
-                    // fade away from the line
-                    let far = if down { to - yy as f32 } else { yy as f32 - from };
-                    let k = 1.0 - (far / h as f32).clamp(0.0, 1.0);
-                    let a = if flat { fill_alpha } else { fill_alpha * (0.25 + 0.75 * k * k) };
+                    let far = if down { peak - yy as f32 } else { yy as f32 - peak };
+                    let k = 1.0 - (far / span).clamp(0.0, 1.0);
+                    let a = if flat { fill_alpha } else { fill_alpha * (0.12 + 0.88 * k) };
                     if cov > 0.0 {
                         self.blend_px(cx, yy, line, cov * a);
                     }

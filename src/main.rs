@@ -8,6 +8,8 @@ mod input;
 mod menu;
 mod metrics;
 mod about;
+mod icons;
+mod settings;
 mod backdrop;
 mod popup;
 mod procicon;
@@ -25,6 +27,7 @@ use config::Config;
 use metrics::Metrics;
 use std::cell::RefCell;
 use about::About;
+use icons::Icon;
 use popup::Popup;
 use taskbar::Taskbar;
 use util::{pcwstr, wide};
@@ -66,6 +69,9 @@ const MENU_TASKMGR: usize = 4;
 const MENU_ABOUT: usize = 5;
 const MENU_CHECK_UPDATE: usize = 6;
 const MENU_GET_UPDATE: usize = 7;
+const MENU_SETTINGS: usize = 8;
+/// + module index: the settings page of that module
+const MENU_CUSTOMIZE_BASE: usize = 20;
 
 struct App {
     cfg: Config,
@@ -89,6 +95,7 @@ struct App {
     about: About,
     /// the battery charts in their own window
     charts: popup::chart_window::ChartWindow,
+    settings: settings::SettingsWindow,
     /// newer release found by the update check, shown in the menu
     update_available: Option<String>,
     remotes: remote::Remotes,
@@ -187,7 +194,7 @@ fn fullscreen_active(own: HWND) -> bool {
         let mut cls = [0u16; 64];
         let n = GetClassNameW(fg, &mut cls) as usize;
         let cls = String::from_utf16_lossy(&cls[..n]);
-        if matches!(cls.as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "WinStatsPopup" | "WinStatsAbout") {
+        if matches!(cls.as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "WinStatsPopup" | "WinStatsAbout" | settings::CLASS) {
             return false;
         }
         let mut rc = RECT::default();
@@ -278,6 +285,7 @@ fn main() {
         register_class(hinstance, "WinStatsShadow", Some(shadow_wndproc));
         register_class(hinstance, "WinStatsAbout", Some(about_wndproc));
         register_class(hinstance, popup::chart_window::CLASS, Some(chart_wndproc));
+        register_class(hinstance, settings::CLASS, Some(settings::wndproc));
     }
 
     let hidden = unsafe {
@@ -366,6 +374,7 @@ fn main() {
             popup,
             about,
             charts: popup::chart_window::ChartWindow::new(hinstance),
+            settings: settings::SettingsWindow::new(hinstance),
             update_available: None,
             remotes: remote::Remotes::new(),
             tips: HWND::default(),
@@ -713,23 +722,27 @@ impl App {
                 }
             }
         }
+        // what is looked at now: the open popup's module, or the one the settings window shows
+        let popup = self.popup.kind.filter(|_| self.popup.visible && self.popup.source.is_none());
+        let page = self.settings.kind();
+        let seen = |k: Kind| popup == Some(k) || page == Some(k);
         let share_details = self.share.as_ref().map_or(false, |s| s.details_wanted());
         // a master looking at this machine gets the GPU sensors and per-process use too
-        self.metrics.gpu_details = (self.popup.visible && self.popup.source.is_none() && self.popup.kind == Some(Kind::Gpu)) || share_details;
-        self.metrics.npu_details = self.popup.visible && self.popup.source.is_none() && self.popup.kind == Some(Kind::Npu);
-        self.metrics.control_details = self.popup.visible && self.popup.source.is_none() && self.popup.kind == Some(Kind::Battery);
-        // the power worker samples fast only while the local battery or CPU popup is open
-        let power_open = self.popup.visible && self.popup.source.is_none() && matches!(self.popup.kind, Some(Kind::Battery) | Some(Kind::Cpu));
+        self.metrics.gpu_details = seen(Kind::Gpu) || share_details;
+        self.metrics.npu_details = seen(Kind::Npu);
+        self.metrics.control_details = seen(Kind::Battery);
+        // the power worker samples fast only while the local battery or CPU module is looked at
+        let power_open = seen(Kind::Battery) || seen(Kind::Cpu);
         if let Some(p) = self.metrics.power_mon.as_ref() {
             p.set_active(power_open, self.cfg.update_ms);
         }
         let started = std::time::Instant::now();
         // per-process sampling only for the popups that list processes (it is the heaviest part
         // of a tick, and it runs on the thread that also animates the battery flow)
-        let lists = matches!(self.popup.kind, Some(Kind::Cpu) | Some(Kind::Mem) | Some(Kind::Gpu) | Some(Kind::Npu) | Some(Kind::Disk));
-        self.metrics.update((self.popup.visible && self.popup.source.is_none() && lists) || share_details);
-        // latency probe only while the local network popup is open
-        let net_open = self.popup.visible && self.popup.source.is_none() && self.popup.kind == Some(Kind::Net);
+        let lists = [Kind::Cpu, Kind::Mem, Kind::Gpu, Kind::Npu, Kind::Disk].into_iter().any(seen);
+        self.metrics.update(lists || share_details);
+        // latency probe only while the local network module is looked at
+        let net_open = seen(Kind::Net);
         self.ping.set(net_open, &self.cfg.ping_host);
         let (lat, jit, target) = self.ping.read();
         // the section title names what is actually measured (a fallback may be in use)
@@ -799,6 +812,7 @@ impl App {
             self.render();
         }
         self.render_charts();
+        self.settings.refresh();
         // the whole tick runs on the UI thread: anything slow here is a visible stall
         let ms = started.elapsed().as_millis();
         if ms > 250 {
@@ -1307,6 +1321,9 @@ impl App {
             if !self.charts.hwnd.is_invalid() {
                 let _ = DestroyWindow(self.charts.hwnd);
             }
+            if !self.settings.hwnd.is_invalid() {
+                let _ = DestroyWindow(self.settings.hwnd);
+            }
             if IsWindow(self.bar).as_bool() {
                 let _ = DestroyWindow(self.bar);
             }
@@ -1347,7 +1364,7 @@ unsafe extern "system" fn hidden_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, l
                 unsafe {
                     let _ = KillTimer(hwnd, TIMER_AGENT_HINT);
                 }
-                agent_hint(hwnd);
+                agent_hint();
                 return LRESULT(0);
             }
             if wparam.0 == TIMER_ZORDER {
@@ -1379,7 +1396,11 @@ unsafe extern "system" fn hidden_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, l
             LRESULT(0)
         }
         update::WM_APP_UPDATE => {
-            update_result(hwnd, wparam.0 == 1);
+            update_result(wparam.0 == 1);
+            LRESULT(0)
+        }
+        WM_APP_SETTINGS => {
+            settings::open(widgets::MODULES.get(wparam.0).map(|k| settings::Page::Module(*k)));
             LRESULT(0)
         }
         WM_APP_DNS_DONE => {
@@ -1481,7 +1502,9 @@ unsafe extern "system" fn about_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
         WM_LBUTTONUP => {
             let x = (lparam.0 & 0xFFFF) as i16 as i32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-            with_app(|app| app.about.click(x, y));
+            if with_app(|app| app.about.click(x, y)) == Some(true) {
+                menu_command(MENU_CHECK_UPDATE as u32);
+            }
             LRESULT(0)
         }
         WM_SETCURSOR => {
@@ -1980,6 +2003,16 @@ unsafe fn menu_item(menu: HMENU, id: usize, text: &str, checked: bool) {
     let _ = unsafe { AppendMenuW(menu, flags, id, pcwstr(&t)) };
 }
 
+/// A line icon for the last entry added.
+unsafe fn menu_icon(menu: HMENU, icon: Icon, dpi: u32) {
+    unsafe {
+        let pos = GetMenuItemCount(menu) - 1;
+        if let Some(bmp) = menu::icon(icon, dpi).filter(|_| pos >= 0) {
+            menu::set_item_bitmap(menu, pos as u32, bmp);
+        }
+    }
+}
+
 /// Checkable entry with a colour square in the check column instead of a tick.
 unsafe fn menu_color_item(menu: HMENU, id: usize, text: &str, checked: bool, color: Option<Color>, dpi: u32) {
     unsafe {
@@ -2011,12 +2044,13 @@ unsafe fn menu_submenu_ex(menu: HMENU, sub: HMENU, text: &str, enabled: bool) {
 
 /// Settings menu: one submenu per module with a checkable entry per widget type.
 unsafe fn build_menu(st: &MenuState) -> Option<HMENU> {
-    let MenuState { cfg, hybrid, splittable, gpu_ok, npu_ok, battery_ok, update, remotes, dpi, vertical, light, .. } = st;
-    let (hybrid, splittable, gpu_ok, npu_ok, battery_ok, dpi, vertical, light) = (*hybrid, *splittable, *gpu_ok, *npu_ok, *battery_ok, *dpi, *vertical, *light);
+    let MenuState { cfg, hybrid, splittable, gpu_ok, npu_ok, battery_ok, update, remotes, dpi, vertical, .. } = st;
+    let (hybrid, splittable, gpu_ok, npu_ok, battery_ok, dpi, vertical) = (*hybrid, *splittable, *gpu_ok, *npu_ok, *battery_ok, *dpi, *vertical);
     let update = update.as_deref();
     let remotes: &[RemoteEntry] = remotes;
     unsafe {
         let menu = CreatePopupMenu().ok()?;
+        menu::one_column(menu);
         for (mi, kind) in widgets::MODULES.iter().enumerate() {
             // most machines have no NPU: no entry at all rather than a greyed one
             if *kind == Kind::Npu && !npu_ok && !widgets::CATALOG.iter().any(|(k, n, _)| *k == Kind::Npu && cfg.widgets.iter().any(|w| w == n)) {
@@ -2069,6 +2103,8 @@ unsafe fn build_menu(st: &MenuState) -> Option<HMENU> {
                 Kind::Battery => battery_ok,
                 _ => true,
             };
+            let _ = AppendMenuW(sub, MF_SEPARATOR, 0, PCWSTR::null());
+            menu_item(sub, MENU_CUSTOMIZE_BASE + mi, &t("settings.customize_window"), false);
             let title = if !available {
                 format!("{}  {}", kind.title(), t("menu.na"))
             } else if enabled {
@@ -2077,132 +2113,43 @@ unsafe fn build_menu(st: &MenuState) -> Option<HMENU> {
                 kind.title().to_string()
             };
             menu_submenu_ex(menu, sub, &title, available);
+            menu_icon(menu, Icon::of(*kind), dpi);
         }
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         if let Some(rm) = remote_menu(cfg, remotes, dpi, vertical) {
             let any = !cfg.remotes.is_empty();
             menu_submenu(menu, rm, &if any { format!("{}  \u{2022}", t("menu.remote")) } else { t("menu.remote") });
+            menu_icon(menu, Icon::Remote, dpi);
         }
-        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        // appearance and behaviour in one submenu
-        let settings = CreatePopupMenu().ok()?;
-        menu_item(settings, MENU_LABELS, &t("menu.labels"), cfg.labels);
-
-        let accent = CreatePopupMenu().ok()?;
-        for (i, (name, title, c)) in widgets::PALETTE.iter().enumerate() {
-            menu_color_item(accent, MENU_ACCENT_BASE + i, &t(title), cfg.accent == *name, palette_color(name, *c), dpi);
-        }
-        menu_submenu(settings, accent, &t("menu.accent_colour"));
-
-        // the strip's current look (light or dark taskbar) gets its own outline colour
-        let outline = CreatePopupMenu().ok()?;
-        let current = if light { &cfg.outline_light } else { &cfg.outline_dark };
-        menu_item(outline, MENU_OUTLINE_BASE, &t("menu.outline_default"), current.is_empty());
-        for (i, (name, title, c)) in widgets::PALETTE.iter().enumerate().skip(1) {
-            menu_color_item(outline, MENU_OUTLINE_BASE + i, &t(title), current == name, Some(*c), dpi);
-        }
-        menu_submenu(settings, outline, &t("menu.outline_colour"));
-
-        let font = CreatePopupMenu().ok()?;
-        for (i, (scale, title)) in FONT_SIZES.iter().enumerate() {
-            menu_item(font, MENU_FONT_BASE + i, &t(title), (cfg.font_scale - scale).abs() < 0.01);
-        }
-        menu_submenu(settings, font, &t("menu.font_size"));
-
-        let chart = CreatePopupMenu().ok()?;
-        for (i, (w, title)) in CHART_WIDTHS.iter().enumerate() {
-            menu_item(chart, MENU_CHART_BASE + i, &t(title), cfg.chart_width == *w);
-        }
-        menu_submenu(settings, chart, &t("menu.chart_width"));
-
-        let bars = CreatePopupMenu().ok()?;
-        for (i, (name, _, title)) in widgets::BAR_WIDTHS.iter().enumerate() {
-            menu_item(bars, MENU_BAR_BASE + i, &t(title), cfg.bar_width == *name);
-        }
-        menu_submenu(settings, bars, &t("menu.bar_width"));
-
-        let top = CreatePopupMenu().ok()?;
-        for (i, n) in TOP_COUNTS.iter().enumerate() {
-            menu_item(top, MENU_TOP_BASE + i, &n.to_string(), cfg.top_processes == *n);
-        }
-        menu_submenu(settings, top, &t("menu.top_processes"));
-
-        let pos = CreatePopupMenu().ok()?;
-        menu_item(pos, MENU_POS_RIGHT, &t("menu.pos_right"), cfg.position != "left");
-        menu_item(pos, MENU_POS_LEFT, &t("menu.pos_left"), cfg.position == "left");
-        menu_submenu(settings, pos, &t("menu.position"));
         let displays = CreatePopupMenu().ok()?;
         menu_item(displays, MENU_DISPLAY_BASE, &t("menu.primary_display"), cfg.monitor.is_empty());
         for (i, display) in st.displays.iter().enumerate() {
             menu_item(displays, MENU_DISPLAY_BASE + 1 + i, &display.label.replace('&', "&&"), cfg.monitor == display.id);
         }
         menu_submenu(menu, displays, &t("menu.display"));
-
-        let interval = CreatePopupMenu().ok()?;
-        for (i, (ms, title)) in INTERVALS.iter().enumerate() {
-            menu_item(interval, MENU_INTERVAL_BASE + i, title, cfg.update_ms == *ms);
-        }
-        menu_submenu(settings, interval, &t("menu.update_interval"));
-
-        let proc_interval = CreatePopupMenu().ok()?;
-        for (i, (ms, title)) in INTERVALS.iter().enumerate() {
-            menu_item(proc_interval, MENU_PROC_INTERVAL_BASE + i, title, cfg.proc_update_ms == *ms);
-        }
-        menu_submenu(settings, proc_interval, &t("menu.proc_interval"));
-
-        let theme = CreatePopupMenu().ok()?;
-        menu_item(theme, MENU_THEME_AUTO, &t("menu.theme_auto"), cfg.theme == "auto");
-        menu_item(theme, MENU_THEME_DARK, &t("menu.theme_dark"), cfg.theme == "dark");
-        menu_item(theme, MENU_THEME_LIGHT, &t("menu.theme_light"), cfg.theme == "light");
-        menu_submenu(settings, theme, &t("menu.theme"));
-
-        let styles = CreatePopupMenu().ok()?;
-        for (i, (value, key)) in style::STYLES.iter().enumerate() {
-            menu_item(styles, MENU_STYLE_BASE + i, &t(key), style::Style::from_config(&cfg.style) == style::Style::from_config(value));
-        }
-        menu_submenu(settings, styles, &t("menu.style"));
-
-        let opacity = CreatePopupMenu().ok()?;
-        for (i, (value, key)) in POPUP_OPACITY.iter().enumerate() {
-            menu_item(opacity, MENU_OPACITY_BASE + i, &t(key), cfg.popup_opacity == *value);
-        }
-        menu_submenu(settings, opacity, &t("menu.popup_opacity"));
-        let temps = CreatePopupMenu().ok()?;
-        menu_item(temps, MENU_TEMP_CELSIUS, &t("menu.celsius"), cfg.temp_unit != "fahrenheit");
-        menu_item(temps, MENU_TEMP_FAHRENHEIT, &t("menu.fahrenheit"), cfg.temp_unit == "fahrenheit");
-        menu_submenu(settings, temps, &t("menu.temp_units"));
-        let anim = CreatePopupMenu().ok()?;
-        let mode = cfg.animation_mode.as_str();
-        let windows_on = util::animations_enabled();
-        let auto_label = format!("{}  ({})", t("menu.anim_auto"), t(if windows_on { "menu.anim_windows_on" } else { "menu.anim_windows_off" }));
-        menu_item(anim, MENU_ANIM_AUTO, &auto_label, mode != "on" && mode != "off");
-        menu_item(anim, MENU_ANIM_ON, &t("menu.anim_on"), mode == "on");
-        menu_item(anim, MENU_ANIM_OFF, &t("menu.anim_off"), mode == "off");
-        menu_submenu(settings, anim, &t("menu.animations"));
-
-        let lang = CreatePopupMenu().ok()?;
-        menu_item(lang, MENU_LANG_BASE, &t("menu.lang_system"), cfg.language == "auto");
-        let _ = AppendMenuW(lang, MF_SEPARATOR, 0, PCWSTR::null());
-        for (i, (code, name, _)) in i18n::LOCALES.iter().enumerate() {
-            menu_item(lang, MENU_LANG_BASE + 1 + i, name, cfg.language == *code);
-        }
-        menu_submenu(settings, lang, &t("menu.language"));
-        menu_submenu(menu, settings, &t("menu.settings"));
+        menu_icon(menu, Icon::Strip, dpi);
 
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        menu_item(menu, MENU_AUTOSTART, &t("menu.start_with_windows"), util::autostart_enabled());
-        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        menu_item(menu, MENU_SETTINGS, &t("menu.settings"), false);
+        menu_icon(menu, Icon::Gear, dpi);
+        let autostart = util::autostart_enabled();
+        menu_item(menu, MENU_AUTOSTART, &t("menu.start_with_windows"), autostart);
+        if !autostart {
+            menu_icon(menu, Icon::Power, dpi);
+        }
         menu_item(menu, MENU_TASKMGR, &t("menu.task_manager"), false);
-        menu_item(menu, MENU_CONFIG, &t("menu.open_config"), false);
-        menu_item(menu, MENU_RELOAD, &t("menu.reload_config"), false);
+        menu_icon(menu, Icon::Pulse, dpi);
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         menu_item(menu, MENU_ABOUT, &t("menu.about"), false);
+        menu_icon(menu, Icon::Info, dpi);
         match update {
             Some(v) => menu_item(menu, MENU_GET_UPDATE, &i18n::tf("menu.update_available", &[("v", v)]), false),
             None => menu_item(menu, MENU_CHECK_UPDATE, &t("menu.check_updates"), false),
         }
+        menu_icon(menu, Icon::Down, dpi);
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         menu_item(menu, MENU_EXIT, &t("menu.exit"), false);
+        menu_icon(menu, Icon::Close, dpi);
         Some(menu)
     }
 }
@@ -2226,7 +2173,7 @@ fn open_url(url: &str) {
 
 /// Once, from the second start while no other machine is connected: offer the page that tells
 /// how to put the agent on other computers.
-fn agent_hint(hidden: HWND) {
+fn agent_hint() {
     let ask = with_app(|app| {
         let ask = !app.cfg.agent_hint_shown && app.cfg.remotes.is_empty();
         if ask {
@@ -2239,17 +2186,15 @@ fn agent_hint(hidden: HWND) {
     if !ask {
         return;
     }
-    let title = wide(&t("dialog.agents_title"));
-    let text = wide(&t("dialog.agents_text"));
-    let r = unsafe { MessageBoxW(hidden, pcwstr(&text), pcwstr(&title), MB_YESNO | MB_ICONQUESTION | MB_TOPMOST | MB_SETFOREGROUND) };
-    if r == IDYES {
+    let Some(place) = with_app(|app| dialog_place(app)) else { return };
+    if input::ask(&t("dialog.agents_title"), &t("dialog.agents_text"), place, &t("settings.guide"), Some(&t("settings.not_now"))) {
         open_url(AGENT_DOCS_URL);
     }
 }
 
 /// A finished update check: remember a newer release for the menu; after a manual check also
 /// tell the user what was found.
-fn update_result(hidden: HWND, manual: bool) {
+fn update_result(manual: bool) {
     let Some(result) = update::take_result() else { return };
     let current = about::VERSION;
     let newer = match &result {
@@ -2264,15 +2209,18 @@ fn update_result(hidden: HWND, manual: bool) {
     if !manual {
         return;
     }
-    let title = wide(&t("update.title"));
-    let (text, style) = match (&result, &newer) {
-        (Ok(_), Some(v)) => (i18n::tf("update.available", &[("v", v), ("cur", current)]), MB_YESNO | MB_ICONQUESTION),
-        (Ok(_), None) => (i18n::tf("update.latest", &[("v", current)]), MB_OK | MB_ICONINFORMATION),
-        (Err(e), _) => (i18n::tf("update.failed", &[("err", e)]), MB_OK | MB_ICONERROR),
+    let text = match (&result, &newer) {
+        (Ok(_), Some(v)) => i18n::tf("update.available", &[("v", v), ("cur", current)]),
+        (Ok(_), None) => i18n::tf("update.latest", &[("v", current)]),
+        (Err(e), _) => i18n::tf("update.failed", &[("err", e)]),
     };
-    let text_w = wide(&text);
-    let r = unsafe { MessageBoxW(hidden, pcwstr(&text_w), pcwstr(&title), style | MB_TOPMOST) };
-    if newer.is_some() && r == IDYES {
+    let Some(place) = with_app(|app| dialog_place(app)) else { return };
+    let (open, cancel) = (t("settings.open"), t("dialog.cancel"));
+    let yes = match &newer {
+        Some(_) => input::ask(&t("update.title"), &text, place, &open, Some(&cancel)),
+        None => input::ask(&t("update.title"), &text, place, &t("dialog.ok"), None),
+    };
+    if newer.is_some() && yes {
         open_url(update::RELEASES_URL);
     }
 }
@@ -2293,8 +2241,6 @@ struct MenuState {
     dpi: u32,
     /// the taskbar is docked at a side: the vertical-layout items are shown
     vertical: bool,
-    /// the strip is drawn for a light taskbar: the outline colour item edits `outline_light`
-    light: bool,
     /// where the menu opens and which corner of it sits there (see `App::menu_anchor`)
     anchor: POINT,
     align: TRACK_POPUP_MENU_FLAGS,
@@ -2320,7 +2266,6 @@ fn menu_state(fresh: bool) -> Option<MenuState> {
             displays: app.menu_displays.clone(),
             dpi: app.taskbar.as_ref().map(|t| t.dpi()).or_else(|| util::dpi_for_window(app.hidden)).unwrap_or(96),
             vertical: app.taskbar.as_ref().map_or(false, |t| t.vertical()),
-            light: app.strip_light(),
             anchor: app.menu_anchor().0,
             align: app.menu_anchor().1,
         }
@@ -2331,7 +2276,8 @@ fn menu_state(fresh: bool) -> Option<MenuState> {
 fn menu_sticky(id: u32) -> bool {
     let id = id as usize;
     match id {
-        MENU_EXIT | MENU_CONFIG | MENU_RELOAD | MENU_TASKMGR | MENU_ABOUT | MENU_CHECK_UPDATE | MENU_GET_UPDATE | MENU_REMOTE_ADD | MENU_REMOTE_INSTALL => false,
+        c if (MENU_CUSTOMIZE_BASE..MENU_CUSTOMIZE_BASE + widgets::MODULE_COUNT).contains(&c) => false,
+        MENU_EXIT | MENU_SETTINGS | MENU_CONFIG | MENU_RELOAD | MENU_TASKMGR | MENU_ABOUT | MENU_CHECK_UPDATE | MENU_GET_UPDATE | MENU_REMOTE_ADD | MENU_REMOTE_INSTALL => false,
         // the Display entries (not the whole range up to the remote machines: the style menu
         // at MENU_STYLE_BASE stays open like the other settings)
         c if (MENU_DISPLAY_BASE..MENU_DISPLAY_BASE + 100).contains(&c) => false,
@@ -2350,6 +2296,8 @@ fn menu_command(cmd: u32) {
         0 => {}
         MENU_EXIT => unsafe { PostQuitMessage(0) },
         MENU_TASKMGR => open_taskmgr(),
+        MENU_SETTINGS => settings::open(None),
+        c if (MENU_CUSTOMIZE_BASE..MENU_CUSTOMIZE_BASE + widgets::MODULE_COUNT).contains(&c) => settings::open(Some(settings::Page::Module(widgets::MODULES[c - MENU_CUSTOMIZE_BASE]))),
         MENU_CONFIG => {
             let verb = wide("open");
             let path = wide(&Config::path().to_string_lossy());
@@ -2407,9 +2355,9 @@ const LABEL_MAX: usize = widgets::LABEL_MAX;
 
 use remote::default_label;
 
-/// Where a dialog opened from the menu goes: the strip's DPI and the point just above the strip,
-/// under the pointer.
-fn dialog_anchor(app: &App) -> (u32, POINT) {
+/// Where a dialog goes: just above the strip, under the pointer; over the settings window when
+/// it was opened from there. Its colours are the popups'.
+fn dialog_place(app: &App) -> input::Place {
     let dpi = app.taskbar.as_ref().map(|t| t.dpi()).unwrap_or(96);
     let mut pt = POINT::default();
     let mut bar = RECT::default();
@@ -2417,7 +2365,16 @@ fn dialog_anchor(app: &App) -> (u32, POINT) {
         let _ = GetCursorPos(&mut pt);
         let _ = GetWindowRect(app.bar, &mut bar);
     }
-    (dpi, POINT { x: pt.x, y: bar.top.min(pt.y) })
+    let mut above = POINT { x: pt.x, y: bar.top.min(pt.y) };
+    if app.settings.visible && unsafe { GetForegroundWindow() } == app.settings.hwnd {
+        let mut r = RECT::default();
+        unsafe {
+            let _ = GetWindowRect(app.settings.hwnd, &mut r);
+        }
+        above = POINT { x: (r.left + r.right) / 2, y: (r.top + r.bottom * 2) / 3 };
+    }
+    let theme = app.popup_theme();
+    input::Place { dpi, above, light: theme.light, accent: theme.accent }
 }
 
 /// Longest address and token the Add by address dialog takes.
@@ -2429,15 +2386,15 @@ const TOKEN_MAX: usize = 200;
 /// connected at once with a CPU history and a memory percentage; its id and name come with the
 /// agent's first answer (see `Remotes::poll`).
 fn add_remote_by_address() {
-    let Some((dpi, above)) = with_app(|app| {
+    let Some(place) = with_app(|app| {
         app.popup.hide("add remote");
-        dialog_anchor(app)
+        dialog_place(app)
     }) else {
         return;
     };
     let mut typed = String::new();
     let address = loop {
-        let text = input::prompt(&t("dialog.address_title"), &t("dialog.address_prompt"), &typed, ADDRESS_MAX, dpi, above, &t("dialog.ok"), &t("dialog.cancel"));
+        let text = input::prompt(&t("dialog.address_title"), &t("dialog.address_prompt"), &typed, ADDRESS_MAX, place, &t("dialog.ok"), &t("dialog.cancel"));
         let Some(text) = text else { return };
         if let Some(a) = remote::normalize_address(&text) {
             break a;
@@ -2449,7 +2406,7 @@ fn add_remote_by_address() {
         typed = text;
     };
     let caption = tf("dialog.token_title", &[("address", &address)]);
-    let Some(token) = input::prompt(&caption, &t("dialog.token_prompt"), "", TOKEN_MAX, dpi, above, &t("dialog.ok"), &t("dialog.cancel")) else {
+    let Some(token) = input::prompt(&caption, &t("dialog.token_prompt"), "", TOKEN_MAX, place, &t("dialog.ok"), &t("dialog.cancel")) else {
         return;
     };
     let token = token.trim().to_string();
@@ -2481,18 +2438,18 @@ fn add_remote_by_address() {
 /// heard so far, then it is connected with it; for a configured one, a new token (the current
 /// one in the box) that the link takes at once. Empty = the agent has no token.
 fn remote_token(entry: usize) {
-    let Some((e, current, dpi, above)) = with_app(|app| {
+    let Some((e, current, place)) = with_app(|app| {
         app.popup.hide("token");
         let e = app.menu_remote.get(entry)?.clone();
         let current = e.key.as_ref().and_then(|k| app.cfg.remotes.get(k)).map(|rc| rc.token.clone()).unwrap_or_default();
-        let (dpi, above) = dialog_anchor(app);
-        Some((e, current, dpi, above))
+        let place = dialog_place(app);
+        Some((e, current, place))
     })
     .flatten() else {
         return;
     };
     let caption = tf("dialog.token_title", &[("address", &e.name)]);
-    let Some(token) = input::prompt(&caption, &t("dialog.token_prompt"), &current, TOKEN_MAX, dpi, above, &t("dialog.ok"), &t("dialog.cancel")) else {
+    let Some(token) = input::prompt(&caption, &t("dialog.token_prompt"), &current, TOKEN_MAX, place, &t("dialog.ok"), &t("dialog.cancel")) else {
         return;
     };
     let token = token.trim().to_string();
@@ -2522,24 +2479,21 @@ fn remote_token(entry: usize) {
 /// Ask for a new label for the machine in entry `entry` of the Remote submenu; an empty answer
 /// brings back the default one.
 fn edit_remote_label(entry: usize) {
-    // the dialog's own background: the preview draws on it with matching colours
-    let window = unsafe { windows::Win32::Graphics::Gdi::GetSysColor(windows::Win32::Graphics::Gdi::COLOR_WINDOW) };
-    let bg = Color::rgb((window & 0xFF) as u8, ((window >> 8) & 0xFF) as u8, ((window >> 16) & 0xFF) as u8);
-    let light = bg.r as u32 + bg.g as u32 + bg.b as u32 > 3 * 128;
     // the machine, its label, whether labels show, and the strip's theme for this machine
-    let Some((key, name, current, shown, theme, dpi, above)) = with_app(|app| {
+    let Some((key, name, current, shown, theme, place)) = with_app(|app| {
         app.popup.hide("label");
         let key = app.menu_remote.get(entry)?.key.clone()?;
         let rc = app.cfg.remotes.get(&key)?;
         let current = if rc.label.is_empty() { default_label(&rc.name) } else { rc.label.clone() };
-        let theme = remote_theme(&app.cfg, &app.theme_for(light), &key);
-        let (dpi, above) = dialog_anchor(app);
-        Some((key, rc.name.clone(), current, rc.labels, theme, dpi, above))
+        let theme = remote_theme(&app.cfg, &app.popup_theme(), &key);
+        let place = dialog_place(app);
+        Some((key, rc.name.clone(), current, rc.labels, theme, place))
     })
     .flatten() else {
         return;
     };
     let fallback = default_label(&name);
+    let bg = place.back();
     // CPU, memory and GPU charts as on the strip with the label typed, fed with made-up data
     // that drifts calmly
     let mut sim = PreviewSim::new();
@@ -2565,7 +2519,7 @@ fn edit_remote_label(entry: usize) {
     });
     let caption = tf("dialog.label_title", &[("name", &name)]);
     let extras = input::Extras { check: Some((t("menu.labels"), shown)), preview: Some(preview) };
-    let Some((text, show)) = input::prompt_ex(&caption, &t("dialog.label_prompt"), &current, LABEL_MAX, dpi, above, &t("dialog.ok"), &t("dialog.cancel"), extras) else {
+    let Some((text, show)) = input::prompt_ex(&caption, &t("dialog.label_prompt"), &current, LABEL_MAX, place, &t("dialog.ok"), &t("dialog.cancel"), extras) else {
         return;
     };
     with_app(|app| {
@@ -2625,6 +2579,7 @@ impl PreviewSim {
 
 fn show_menu() {
     let Some(st) = menu_state(true) else { return };
+    with_app(|app| menu::set_dark(!app.is_light()));
     let cmd = unsafe {
         let Some(menu) = build_menu(&st) else {
             menu::free_bitmaps();
@@ -2646,6 +2601,8 @@ const PING_HOST_MAX: usize = 63;
 const DNS_FIELD_MAX: usize = 100;
 /// posted by the DNS thread when the elevated command is done (wparam = exit code)
 const WM_APP_DNS_DONE: u32 = WM_APP + 0x78;
+/// the gear of a popup: open the settings window (wparam = index in `MODULES`)
+const WM_APP_SETTINGS: u32 = WM_APP + 0x79;
 
 /// A host name or an IPv4 / IPv6 address, as far as its characters go; empty switches ping off.
 fn ping_host_ok(s: &str) -> bool {
@@ -2850,6 +2807,12 @@ impl App {
                 return;
             }
             popup::Action::Settings => {
+                // opened from the message loop: the window samples and draws through the app
+                if let Some(i) = self.popup.kind.and_then(|k| widgets::MODULES.iter().position(|m| *m == k)) {
+                    unsafe {
+                        let _ = PostMessageW(self.hidden, WM_APP_SETTINGS, WPARAM(i), LPARAM(0));
+                    }
+                }
                 return;
             }
             popup::Action::Track => {

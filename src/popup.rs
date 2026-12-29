@@ -16,7 +16,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 #[path = "popup_battery.rs"]
 mod battery_view;
 #[path = "popup_cards.rs"]
-mod cards;
+pub mod cards;
 #[path = "popup_chart.rs"]
 pub mod chart_window;
 #[path = "popup_graphs.rs"]
@@ -301,7 +301,7 @@ fn series_index(n: usize, w: i32, dx: i32) -> Option<usize> {
 /// Where rows with these keys (in their default order) go given the user's `order`: listed keys
 /// by their place in it, an unlisted one right after the listed row it follows by default.
 /// Rows sharing a key (one per fan) stay together. Returns indices into `keys`.
-fn arrange(keys: &[&str], order: &[String]) -> Vec<usize> {
+pub fn arrange(keys: &[&str], order: &[String]) -> Vec<usize> {
     let pos = |k: &str| order.iter().position(|o| o == k).map(|p| p as isize);
     let mut v: Vec<(isize, u8, usize)> = Vec::with_capacity(keys.len());
     for (i, k) in keys.iter().enumerate() {
@@ -316,7 +316,7 @@ fn arrange(keys: &[&str], order: &[String]) -> Vec<usize> {
 
 /// The stored order after a drag: the shown rows in their new order, and every other key of the
 /// old order (rows not shown now, the other popups) right after the key it followed before.
-fn merge_order(old: &[String], shown: &[String]) -> Vec<String> {
+pub fn merge_order(old: &[String], shown: &[String]) -> Vec<String> {
     let mut out = shown.to_vec();
     for (i, k) in old.iter().enumerate() {
         if out.contains(k) {
@@ -1622,12 +1622,6 @@ impl Ui<'_> {
                 }
             }
         });
-    }
-
-    /// Process section header: the title, and for the local machine the SYS / USER filter
-    /// buttons on the right (filled when on).
-    fn proc_section(&mut self, name: &str, local: bool) {
-        self.proc_section_sorted(name, local, None);
     }
 
     /// A strip of small buttons ending at `right`, the chosen ones raised. Returns its left edge.

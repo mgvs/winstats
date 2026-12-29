@@ -6,7 +6,7 @@ use crate::widgets::Theme;
 
 /// A strip of buttons, the chosen one raised: (label, chosen, action, tooltip). A button without
 /// an action shows a state that cannot be chosen here.
-pub fn segmented(ui: &mut Ui, items: &[(String, bool, Option<Action>, String)]) {
+pub(super) fn segmented(ui: &mut Ui, items: &[(String, bool, Option<Action>, String)]) {
     let f = ui.font(12.0, FW_NORMAL);
     let edge = ui.t.s(2.0);
     let h = ui.t.s(26.0);

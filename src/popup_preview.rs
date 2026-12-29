@@ -190,6 +190,9 @@ pub fn has_data(m: &MetricsData, kind: Kind) -> bool {
 }
 
 /// What drawing a popup outside its window needs to keep between frames.
+/// A "More" line of a drawn popup: x, y, w, h and the fold it opens.
+pub type More = (i32, i32, i32, i32, String);
+
 #[derive(Default)]
 pub struct Stage {
     icons: crate::procicon::IconCache,
@@ -199,25 +202,25 @@ pub struct Stage {
 
 impl Stage {
     /// Draw the popup of `kind` `w` px wide (its padding and background included) on `c`, as the
-    /// settings have it. Returns the height and everything it could show.
+    /// settings have it. Returns the height, everything it could show and its "More" lines.
     #[allow(clippy::too_many_arguments)]
-    pub fn popup(&mut self, c: &mut Canvas, t: &Theme, kind: Kind, m: &MetricsData, w: i32, prefs: &Prefs, flipped: &HashSet<String>, order: &[String], expanded: &HashSet<String>) -> (i32, Vec<Item>) {
+    pub fn popup(&mut self, c: &mut Canvas, t: &Theme, kind: Kind, m: &MetricsData, w: i32, prefs: &Prefs, flipped: &HashSet<String>, order: &[String], expanded: &HashSet<String>) -> (i32, Vec<Item>, Vec<More>) {
         let pad = t.s(PAD_DIP);
         let mut content = Canvas::new();
         let mut tall = t.s(1000.0);
-        let (used, items) = loop {
+        let (used, items, hits) = loop {
             content.resize(w - pad * 2, tall);
             content.clear();
             let mut ui = Ui::new(&mut content, t, w - pad * 2, &mut self.icons, &mut self.locks, &mut self.frozen, expanded, flipped, order, prefs);
             ui.gear = true;
             ui.time_from(m);
             draw_kind(&mut ui, kind, m);
-            let (y, items) = (ui.y, std::mem::take(&mut ui.items));
+            let (y, items, hits) = (ui.y, std::mem::take(&mut ui.items), std::mem::take(&mut ui.hits));
             if y > tall && tall < 20_000 {
                 tall = y + t.s(16.0);
                 continue;
             }
-            break (y, items);
+            break (y, items, hits);
         };
         let h = used + pad * 2;
         c.resize(w, h);
@@ -227,7 +230,14 @@ impl Stage {
         c.fill_round_rect(0, 0, w, h, r, bg);
         c.stroke_round_rect_r(0, 0, w, h, r, t.dim.alpha(0.35));
         c.blit_rect(&content, 0, 0, w - pad * 2, used, pad, pad);
-        (h, items)
+        let more = hits
+            .into_iter()
+            .filter_map(|h| match h.action {
+                Action::Expand(k) if k.starts_with("more:") => Some((h.x + pad, h.y + pad, h.w, h.h, k)),
+                _ => None,
+            })
+            .collect();
+        (h, items, more)
     }
 
     /// The picture of one kind of a graph: the real one, small, of the sample machine. The size
@@ -261,6 +271,9 @@ impl Stage {
 }
 
 #[cfg(test)]
+pub use tests::theme as test_theme;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::widgets::ColorMode;
@@ -288,7 +301,7 @@ mod tests {
                 let mut prefs = Prefs::default();
                 prefs.charts.insert(g.key.into(), id.into());
                 let mut c = Canvas::new();
-                let (h, items) = stage.popup(&mut c, &t, g.kind, &m, 360, &prefs, &none, &[], &none);
+                let (h, items, _) = stage.popup(&mut c, &t, g.kind, &m, 360, &prefs, &none, &[], &none);
                 assert!(h > 100, "{} {id}", g.key);
                 assert!(!items.is_empty(), "{} {id}: no rows", g.key);
                 heights.push(h);
@@ -312,16 +325,16 @@ mod tests {
         let mut stage = Stage::default();
         let none = HashSet::new();
         let mut c = Canvas::new();
-        let (full, items) = stage.popup(&mut c, &t, Kind::Cpu, &m, 360, &Prefs::default(), &none, &[], &none);
+        let (full, items, _) = stage.popup(&mut c, &t, Kind::Cpu, &m, 360, &Prefs::default(), &none, &[], &none);
         assert!(items.iter().any(|i| i.key == "cpu.idle" && !i.on && !i.hidden));
         let mut prefs = Prefs::default();
         prefs.hidden.insert("cpu.system_user".into());
-        let (less, items) = stage.popup(&mut c, &t, Kind::Cpu, &m, 360, &prefs, &none, &[], &none);
+        let (less, items, _) = stage.popup(&mut c, &t, Kind::Cpu, &m, 360, &prefs, &none, &[], &none);
         assert!(less < full);
         // still listed, for the settings to switch it on again
         assert!(items.iter().any(|i| i.key == "cpu.system_user" && i.hidden));
         prefs.look.insert("cpu".into(), crate::config::PopupLook { processes: Some(0), ..Default::default() });
-        let (no_list, _) = stage.popup(&mut c, &t, Kind::Cpu, &m, 360, &prefs, &none, &[], &none);
+        let (no_list, ..) = stage.popup(&mut c, &t, Kind::Cpu, &m, 360, &prefs, &none, &[], &none);
         assert!(no_list < less - 100);
     }
 
@@ -360,7 +373,7 @@ mod tests {
                         prefs.look.insert(g.kind.key().into(), crate::config::PopupLook { palette: 1, fill: "flat".into(), ..Default::default() });
                     }
                     let mut c = Canvas::new();
-                    let (h, _) = stage.popup(&mut c, &t, g.kind, &m, 360, &prefs, &none, &[], &none);
+                    let (h, ..) = stage.popup(&mut c, &t, g.kind, &m, 360, &prefs, &none, &[], &none);
                     sheet.blit_rect(&c, 0, 0, 360, h.min(780), 380 * i as i32, 0);
                     let mut c = Canvas::new();
                     c.resize(260, 122);

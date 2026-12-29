@@ -135,6 +135,22 @@ fn scaled(v: &[f32], max: f32) -> Vec<f32> {
     v.iter().map(|x| x / max.max(1e-9)).collect()
 }
 
+/// A module's two graph colours without a pair chosen for it.
+pub fn own_colors(t: &Theme, kind: Kind) -> (Color, Color) {
+    match kind {
+        Kind::Net => (DOWN, UP),
+        Kind::Disk => (READ, WRITE),
+        Kind::Battery if t.light => (Color::rgb(0x10, 0x89, 0x3E), Color::rgb(0xC2, 0x5E, 0x00)),
+        Kind::Battery => (Color::rgb(0x6C, 0xCB, 0x5F), Color::rgb(0xFC, 0xB0, 0x40)),
+        kind => {
+            let a = t.chart_color(kind, 0.0);
+            // the memory module's colour, or orange where it is the same (both the accent)
+            let mem = t.chart_color(Kind::Mem, 0.0);
+            (a, if kind != Kind::Mem && mem != a { mem } else { AMBER })
+        }
+    }
+}
+
 impl Ui<'_> {
     /// The module's two graph colours.
     pub(super) fn colors(&self) -> (Color, Color) {
@@ -149,18 +165,7 @@ impl Ui<'_> {
 
     /// The colours the module has without a pair chosen for it.
     pub(super) fn own_colors(&self) -> (Color, Color) {
-        match self.kind {
-            Kind::Net => (DOWN, UP),
-            Kind::Disk => (READ, WRITE),
-            Kind::Battery if self.t.light => (Color::rgb(0x10, 0x89, 0x3E), Color::rgb(0xC2, 0x5E, 0x00)),
-            Kind::Battery => (Color::rgb(0x6C, 0xCB, 0x5F), Color::rgb(0xFC, 0xB0, 0x40)),
-            kind => {
-                let a = self.t.chart_color(kind, 0.0);
-                // the memory module's colour, or orange where it is the same (both the accent)
-                let mem = self.t.chart_color(Kind::Mem, 0.0);
-                (a, if kind != Kind::Mem && mem != a { mem } else { AMBER })
-            }
-        }
+        own_colors(self.t, self.kind)
     }
 
     /// Colour of a load mark: by its value where the module is coloured by usage.
@@ -566,9 +571,10 @@ impl Ui<'_> {
     }
 
     /// A row with a small graph between its name and its value.
-    fn lane(&mut self, label: &str, value: &str, hist: &[f32], color: Color, tip: &dyn Fn(f32) -> String) {
+    fn lane(&mut self, label: &str, value: &str, hist: &[f32], color: Color, lanes: usize, tip: &dyn Fn(f32) -> String) {
         let (f, fb) = (self.font(12.0, FW_NORMAL), self.font(12.0, FW_SEMIBOLD));
-        let h = self.t.s(24.0);
+        // a picture is filled by the lanes there are
+        let h = self.t.s(if self.bare { (140.0 / lanes.max(1) as f32 - 5.0).clamp(18.0, 60.0) } else { 24.0 });
         let lh = self.c.measure_text("Xg", f).1;
         let (left, right) = (self.w * 36 / 100, self.t.s(42.0).max(self.c.measure_text(value, fb).0 + self.t.s(8.0)));
         self.clipped(label, self.x0, self.y + (h - lh) / 2, left - self.t.s(8.0), f, self.t.text);
@@ -591,11 +597,11 @@ impl Ui<'_> {
             if m.gpu_engines.is_empty() {
                 // a machine that does not tell its engines apart
                 let hist = vec_of(&m.gpu_history);
-                ui.lane(&t("popup.load"), &now, &hist, color, &pct);
+                ui.lane(&t("popup.load"), &now, &hist, color, 1, &pct);
             }
             for (engine, v) in &m.gpu_engines {
                 let hist = m.engine_histories.iter().find(|h| h.0 == *engine).map(|h| vec_of(&h.1)).unwrap_or_default();
-                ui.lane(&engine_name(*engine).2, &pct(*v), &hist, color, &pct);
+                ui.lane(&engine_name(*engine).2, &pct(*v), &hist, color, m.gpu_engines.len(), &pct);
             }
         });
     }
@@ -753,7 +759,7 @@ impl Ui<'_> {
             for (d, v) in m.disks.iter().zip(&sums) {
                 let value = d.active.map(pct).unwrap_or_else(|| "\u{2014}".into());
                 let hist = scaled(v, max);
-                ui.lane(&d.model, &value, &hist, color, &|x| format_bytes_rate((x * max) as f64));
+                ui.lane(&d.model, &value, &hist, color, m.disks.len(), &|x| format_bytes_rate((x * max) as f64));
             }
         });
     }
