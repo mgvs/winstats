@@ -2514,6 +2514,20 @@ fn draw_gpu(ui: &mut Ui, m: &MetricsData) {
         Some(v) => ui.frow("gpu.load", true, &t("popup.load"), &pct(v), ui.t.usage(v, text)),
         None => ui.frow("gpu.load", true, &t("popup.load"), &t("popup.na"), text),
     }
+    // what the shown adapter is busy with; the load above is its busiest engine
+    for &(engine, v) in &m.gpu_engines {
+        use crate::metrics::gpu::Engine;
+        let (key, default_on, label) = match engine {
+            Engine::Graphics => ("gpu.engine_3d", true, "3D".to_string()),
+            Engine::Compute => ("gpu.engine_compute", true, t("popup.engine_compute")),
+            Engine::Copy => ("gpu.engine_copy", true, t("popup.engine_copy")),
+            Engine::Decode => ("gpu.engine_decode", true, t("popup.engine_decode")),
+            Engine::Encode => ("gpu.engine_encode", true, t("popup.engine_encode")),
+            Engine::Codec => ("gpu.engine_codec", true, t("popup.engine_codec")),
+            Engine::Other => ("gpu.engine_other", false, t("popup.engine_other")),
+        };
+        ui.frow(key, default_on, &label, &pct(v), ui.t.usage(v, text));
+    }
     // memory of the primary adapter in use: "1.2 / 5.9 GB · shared 0.4 GB"
     let primary = m.gpu_primary.as_ref().and_then(|p| m.gpu_adapters.iter().find(|a| a.luid == p.luid));
     let adapter_mem = primary.map(adapter_mem).unwrap_or_default();

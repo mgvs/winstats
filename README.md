@@ -126,7 +126,7 @@ Controls:
   - Memory: history chart, used/free/commit, DDR type, speed and channel count from SMBIOS, a pie chart of where the memory goes
     (process private sets, kernel pools, driver-locked/shared, available) with a legend that lights up under the
     mouse, file cache, top processes by memory;
-  - GPU: history chart, VRAM used/budget, vendor/device id and driver version, every adapter when there are several;
+  - GPU: history chart, load of each kind of engine (3D, compute, copy, video decode and encode), VRAM used/budget, vendor/device id and driver version, every adapter when there are several;
   - Network: interface and IPv4, receive/transmit chart, totals since start, every physical adapter (Ethernet,
     Wi-Fi with the network it is joined to, mobile, Bluetooth) with its own rate and address; clicking an adapter
     takes it out of (or puts it back into) the widget and the chart, switched-off ones are drawn faded; at least one
@@ -249,7 +249,7 @@ Data sources:
 | `cpu_bars` | one bar per logical core | `NtQuerySystemInformation(SystemProcessorPerformanceInformation)` |
 | `cpu_line` | total CPU load history | same |
 | `mem` | used memory in % | `GlobalMemoryStatusEx` |
-| `gpu` | GPU load as in Task Manager | PDH `\GPU Engine(*)\Utilization Percentage` |
+| `gpu` | GPU load as in Task Manager: the busiest engine, the popup lists them all | PDH `\GPU Engine(*)\Utilization Percentage` |
 | `npu` | load of the busiest NPU / compute accelerator | the same counters, for the compute-only adapters `D3DKMTEnumAdapters3` lists (DXGI and DXCore leave NPUs out) |
 | `net` | receive/transmit rate over physical adapters | `GetIfTable2` |
 | `disk` | read/write over all physical disks | PDH `\PhysicalDisk(_Total)` |

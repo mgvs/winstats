@@ -269,6 +269,17 @@ pub struct GpuSample {
     pub pcie_max_gen: Option<u32>,
     #[serde(default)]
     pub pcie_max_width: Option<u32>,
+    /// load per kind of engine (Windows); empty where the system does not tell them apart
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub engines: Vec<EngineSample>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct EngineSample {
+    /// "3d", "compute", "copy", "decode", "encode", "codec" (both ways), "other"
+    pub id: String,
+    /// 0..1
+    pub load: f32,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]

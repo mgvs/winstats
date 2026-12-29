@@ -118,6 +118,9 @@ pub struct MetricsData {
     pub gpu_primary: Option<gpu::AdapterInfo>,
     /// temperature, clocks and power of the primary adapter (popup only), where reported
     pub gpu_perf: gpuperf::Perf,
+    /// load of each kind of engine of the primary adapter, 0..1, in a fixed order; empty without
+    /// the GPU Engine counters
+    pub gpu_engines: Vec<(gpu::Engine, f32)>,
     /// load of the busiest NPU / compute accelerator, 0..1 (local only)
     pub npu: Option<f32>,
     pub npu_history: VecDeque<f32>,
@@ -446,6 +449,9 @@ impl Metrics {
         d.gpu_adapters = self.gpu_dev.adapters.clone();
         d.gpu_primary = self.gpu_dev.primary().cloned();
         d.gpu_perf = self.gpu_dev.primary().map(|a| a.perf).unwrap_or_default();
+        if let (None, Some(p)) = (&self.gpu_stats, &self.pdh) {
+            d.gpu_engines = self.gpu_dev.engines(&p.gpu_engines);
+        }
         d.vram_total = self.gpu_dev.vram_total;
         d.vram_used = self.gpu_dev.vram_used;
         d.vram_budget = self.gpu_dev.vram_budget;
@@ -670,6 +676,7 @@ impl Metrics {
                     loads.retain(|l, _| !d.npus.iter().any(|a| a.luid == *l));
                     d.gpu = self.gpu_dev.set_loads(&loads);
                 }
+                d.gpu_engines = self.gpu_dev.engines(&p.gpu_engines);
                 d.gpu_adapters = self.gpu_dev.adapters.clone();
             }
             if !d.npus.is_empty() {

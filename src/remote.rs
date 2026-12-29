@@ -542,6 +542,8 @@ impl Agent {
             if g.vram_total > 0 {
                 metrics::push(&mut d.vram_history, (g.vram_used as f64 / g.vram_total as f64).clamp(0.0, 1.0) as f32);
             }
+            // a kind this version does not know is left out
+            d.gpu_engines = g.engines.iter().filter_map(|e| Some((metrics::gpu::Engine::from_id(&e.id)?, e.load.clamp(0.0, 1.0)))).collect();
             let p = &mut d.gpu_perf;
             p.temp = g.temp;
             p.hotspot = g.hotspot;
