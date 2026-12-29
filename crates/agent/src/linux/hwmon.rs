@@ -156,6 +156,7 @@ impl CardHwmon {
             match label.as_str() {
                 "edge" | "GPU core" => g.temp = g.temp.or(v),
                 "junction" => g.hotspot = g.hotspot.or(v),
+                "mem" => g.mem_temp = g.mem_temp.or(v),
                 _ => {}
             }
         }
@@ -179,7 +180,8 @@ impl CardHwmon {
         }
         g.power_w = g.power_w.or(power);
         g.power_limit_w = g.power_limit_w.or(self.num("power1_cap").and_then(watts));
-        g.fan_rpm = g.fan_rpm.or(self.num("fan1_input").filter(|r| *r > 0).map(|r| r as u32));
+        // the file is there only when the card has a tachometer, so 0 is a stopped fan
+        g.fan_rpm = g.fan_rpm.or(self.num("fan1_input").filter(|r| *r >= 0).map(|r| r as u32));
         g.fan_pct = g.fan_pct.or(self.num("pwm1").map(|p| ((p.clamp(0, 255) * 100 + 127) / 255) as u32));
         // amdgpu: sclk and mclk in Hz
         let mhz = |v: i64| Some((v / 1_000_000) as u32).filter(|m| *m > 0);
@@ -243,6 +245,8 @@ mod tests {
         fake::file(&t, &format!("{h}/temp1_input"), "54000");
         fake::file(&t, &format!("{h}/temp2_label"), "junction");
         fake::file(&t, &format!("{h}/temp2_input"), "61000");
+        fake::file(&t, &format!("{h}/temp3_label"), "mem");
+        fake::file(&t, &format!("{h}/temp3_input"), "72000");
         fake::file(&t, &format!("{h}/power1_average"), "45000000");
         fake::file(&t, &format!("{h}/power1_cap"), "203000000");
         fake::file(&t, &format!("{h}/fan1_input"), "1200");
@@ -250,8 +254,12 @@ mod tests {
         fake::file(&t, &format!("{h}/freq1_input"), "2100000000");
         let mut g = GpuSample::default();
         CardHwmon::of(&t.join("dev")).unwrap().fill(&mut g);
-        assert_eq!((g.temp, g.hotspot), (Some(54.0), Some(61.0)));
+        assert_eq!((g.temp, g.hotspot, g.mem_temp), (Some(54.0), Some(61.0), Some(72.0)));
         assert_eq!((g.power_w, g.power_limit_w), (Some(45.0), Some(203.0)));
         assert_eq!((g.fan_rpm, g.fan_pct, g.core_mhz), (Some(1200), Some(100), Some(2100)));
+        fake::file(&t, &format!("{h}/fan1_input"), "0");
+        let mut g = GpuSample::default();
+        CardHwmon::of(&t.join("dev")).unwrap().fill(&mut g);
+        assert_eq!(g.fan_rpm, Some(0));
     }
 }
