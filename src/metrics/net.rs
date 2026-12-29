@@ -27,7 +27,7 @@ struct IfaceSample {
 }
 
 /// One physical adapter as shown in the popup.
-#[derive(Clone, Debug)]
+#[derive(Default, Clone, Debug)]
 pub struct NetIface {
     pub luid: u64,
     pub guid: GUID,

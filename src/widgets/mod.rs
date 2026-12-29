@@ -187,6 +187,19 @@ pub enum Kind {
 }
 
 impl Kind {
+    /// Its name in the configuration.
+    pub fn key(self) -> &'static str {
+        match self {
+            Kind::Cpu => "cpu",
+            Kind::Gpu => "gpu",
+            Kind::Npu => "npu",
+            Kind::Mem => "mem",
+            Kind::Disk => "disk",
+            Kind::Net => "net",
+            Kind::Battery => "battery",
+        }
+    }
+
     /// Translated module name for the menu.
     pub fn title(self) -> String {
         crate::i18n::t(match self {

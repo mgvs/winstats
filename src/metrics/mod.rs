@@ -57,6 +57,10 @@ pub struct MetricsData {
     /// model name per socket (local only; drawn when there are several)
     pub cpu_socket_names: Vec<String>,
     pub cpu_history: VecDeque<f32>,
+    /// (kernel, programs) share of the CPU along `cpu_history`
+    pub cpu_split_history: VecDeque<(f32, f32)>,
+    /// load history of every core, by its OS index (`cpu_ids`)
+    pub core_histories: Vec<VecDeque<f32>>,
     /// samples taken so far (one per history push): a held popup chart counts what it skipped
     pub samples: u64,
     /// when the last sample came, and the usual time between samples (ms): how long ago a
@@ -66,6 +70,10 @@ pub struct MetricsData {
     /// a held popup chart's view only: how many samples it lags behind the live histories
     pub charts_behind: usize,
     pub mem_history: VecDeque<f32>,
+    /// what the memory in use was made of, 0..1 of all of it: programs, kernel and drivers, the
+    /// rest. Empty until something asked for it (`Metrics::want_mem_parts`) or the memory popup
+    /// was open.
+    pub mem_parts_history: VecDeque<[f32; 3]>,
     pub net_rx: f64,
     pub net_tx: f64,
     pub net_total_rx: u64,
@@ -105,6 +113,9 @@ pub struct MetricsData {
     pub disk_read: f64,
     pub disk_write: f64,
     pub disk_history: VecDeque<(f32, f32)>,
+    /// (read, write) of every physical disk, by its place in `disks`; filled only while the
+    /// per-disk counters are read
+    pub disk_histories: Vec<VecDeque<(f32, f32)>>,
     pub disk_free: u64,
     pub disk_total: u64,
     pub drives: Vec<drives::Drive>,
@@ -121,6 +132,8 @@ pub struct MetricsData {
     /// load of each kind of engine of the primary adapter, 0..1, in a fixed order; empty without
     /// the GPU Engine counters
     pub gpu_engines: Vec<(gpu::Engine, f32)>,
+    /// their histories (starting over with another adapter)
+    pub engine_histories: Vec<(gpu::Engine, VecDeque<f32>)>,
     /// load of the busiest NPU / compute accelerator, 0..1 (local only)
     pub npu: Option<f32>,
     pub npu_history: VecDeque<f32>,
@@ -296,6 +309,12 @@ pub struct Metrics {
     cpu_order: Vec<usize>,
     /// read the per-disk counters every tick (sharing needs them), not only for the popup
     pub want_per_disk: bool,
+    /// keep the memory composition history with the popup closed too (a graph shows it)
+    pub want_mem_parts: bool,
+    /// last read of the programs' memory for it
+    mem_parts_at: Option<std::time::Instant>,
+    /// the adapter `engine_histories` belongs to
+    engines_of: Option<u64>,
     /// the local GPU popup is open: read the GPU sensors, processes and vendor libraries
     pub gpu_details: bool,
     /// the local NPU popup is open: list the processes on the accelerators
@@ -404,6 +423,9 @@ impl Metrics {
             disk_letter: disk_letter.to_string(),
             cpu_order,
             want_per_disk: false,
+            want_mem_parts: false,
+            mem_parts_at: None,
+            engines_of: None,
             gpu_details: false,
             npu_details: false,
             details: None,
@@ -817,26 +839,85 @@ impl Metrics {
                 d.top_io = self.procs.top_io.clone();
                 d.mem_processes = self.procs.mem_total;
             }
-            unsafe {
-                use windows::Win32::System::ProcessStatus::{GetPerformanceInfo, PERFORMANCE_INFORMATION};
-                let mut pi = PERFORMANCE_INFORMATION { cb: std::mem::size_of::<PERFORMANCE_INFORMATION>() as u32, ..Default::default() };
-                if GetPerformanceInfo(&mut pi, pi.cb).is_ok() {
-                    d.sys.processes = pi.ProcessCount;
-                    d.sys.threads = pi.ThreadCount;
-                    d.sys.handles = pi.HandleCount;
-                    let page = pi.PageSize as u64;
-                    d.mem_kernel_paged = pi.KernelPaged as u64 * page;
-                    d.mem_kernel_nonpaged = pi.KernelNonpaged as u64 * page;
-                    d.mem_cache = pi.SystemCache as u64 * page;
-                }
-            }
+            d.read_performance_info();
             self.update_details();
+        } else if self.want_mem_parts && self.mem_parts_at.map_or(true, |t| t.elapsed().as_secs() >= 5) {
+            // the composition graph goes on with the popup closed: the programs' memory only
+            // every few seconds, it takes a walk over all processes
+            self.mem_parts_at = Some(std::time::Instant::now());
+            self.procs.update();
+            self.data.mem_processes = self.procs.mem_total;
+            self.data.read_performance_info();
         }
+        let luid = self.gpu_dev.primary().map(|a| a.luid);
+        if luid != self.engines_of {
+            self.engines_of = luid;
+            self.data.engine_histories.clear();
+        }
+        let per_disk = details || self.want_per_disk;
+        self.data.push_parts(per_disk);
     }
 }
 
-/// Append to a bounded history.
 impl MetricsData {
+    /// Process, thread and handle counts, the kernel pools and the file cache.
+    fn read_performance_info(&mut self) {
+        use windows::Win32::System::ProcessStatus::{GetPerformanceInfo, PERFORMANCE_INFORMATION};
+        let mut pi = PERFORMANCE_INFORMATION { cb: std::mem::size_of::<PERFORMANCE_INFORMATION>() as u32, ..Default::default() };
+        if unsafe { GetPerformanceInfo(&mut pi, pi.cb) }.is_ok() {
+            self.sys.processes = pi.ProcessCount;
+            self.sys.threads = pi.ThreadCount;
+            self.sys.handles = pi.HandleCount;
+            let page = pi.PageSize as u64;
+            self.mem_kernel_paged = pi.KernelPaged as u64 * page;
+            self.mem_kernel_nonpaged = pi.KernelNonpaged as u64 * page;
+            self.mem_cache = pi.SystemCache as u64 * page;
+        }
+    }
+
+    /// (programs, kernel and drivers, the rest) of the memory in use, bytes.
+    pub fn mem_parts(&self) -> (u64, u64, u64) {
+        let kernel = self.mem_kernel_paged + self.mem_kernel_nonpaged;
+        let programs = self.mem_processes.min(self.mem.used);
+        let kernel = kernel.min(self.mem.used - programs);
+        (programs, kernel, self.mem.used - programs - kernel)
+    }
+
+    /// The histories behind the detailed graphs, once per sample: kernel / programs, every
+    /// core, every GPU engine, the memory's parts and, with `per_disk`, every disk.
+    pub fn push_parts(&mut self, per_disk: bool) {
+        push(&mut self.cpu_split_history, (self.cpu_system, self.cpu_user));
+        for (i, v) in self.cpu_cores.iter().enumerate() {
+            let id = self.cpu_ids.get(i).map_or(i, |d| *d as usize);
+            if id >= 1024 {
+                continue;
+            }
+            if self.core_histories.len() <= id {
+                self.core_histories.resize_with(id + 1, VecDeque::new);
+            }
+            push(&mut self.core_histories[id], *v);
+        }
+        for (engine, v) in &self.gpu_engines {
+            match self.engine_histories.iter_mut().find(|(e, _)| e == engine) {
+                Some((_, h)) => push(h, *v),
+                None => self.engine_histories.push((*engine, VecDeque::from([*v]))),
+            }
+        }
+        if self.mem_processes > 0 && self.mem.total > 0 {
+            let (a, b, c) = self.mem_parts();
+            let f = |v: u64| (v as f64 / self.mem.total as f64) as f32;
+            push(&mut self.mem_parts_history, [f(a), f(b), f(c)]);
+        }
+        if per_disk {
+            if self.disk_histories.len() != self.disks.len() {
+                self.disk_histories = vec![VecDeque::new(); self.disks.len()];
+            }
+            for (h, d) in self.disk_histories.iter_mut().zip(&self.disks) {
+                push(h, (d.read_bps as f32, d.write_bps as f32));
+            }
+        }
+    }
+
     /// A sample went into the histories: count it and keep the time between samples (smoothed,
     /// so one late tick does not shift every timestamp).
     pub fn mark_sample(&mut self) {
@@ -857,11 +938,38 @@ impl MetricsData {
     }
 }
 
+/// Append to a bounded history.
 pub fn push<T>(q: &mut VecDeque<T>, v: T) {
     if q.len() >= HISTORY {
         q.pop_front();
     }
     q.push_back(v);
+}
+
+#[cfg(test)]
+mod parts_tests {
+    use super::*;
+
+    #[test]
+    fn detailed_histories_follow_the_cores_and_the_memory() {
+        let mut d = MetricsData { cpu_cores: vec![0.1, 0.9], cpu_ids: vec![1, 0], cpu_system: 0.1, cpu_user: 0.4, ..Default::default() };
+        d.mem.total = 100;
+        d.mem.used = 60;
+        d.mem_processes = 40;
+        d.mem_kernel_paged = 30;
+        d.push_parts(false);
+        // by OS index, whatever the display order
+        assert_eq!(d.core_histories[0].back(), Some(&0.9));
+        assert_eq!(d.core_histories[1].back(), Some(&0.1));
+        assert_eq!(d.cpu_split_history.back(), Some(&(0.1, 0.4)));
+        // the parts never add up to more than the memory in use
+        assert_eq!(d.mem_parts(), (40, 20, 0));
+        assert!(d.disk_histories.is_empty());
+        for _ in 0..HISTORY + 5 {
+            d.push_parts(false);
+        }
+        assert_eq!(d.core_histories[0].len(), HISTORY);
+    }
 }
 
 #[cfg(test)]

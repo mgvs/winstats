@@ -156,7 +156,7 @@ fn remote_theme(cfg: &Config, base: &Theme, key: &str) -> Theme {
     let mut t = base.clone();
     if let Some(rc) = cfg.remotes.get(key) {
         for (i, k) in widgets::MODULES.iter().enumerate() {
-            t.modes[i] = match rc.colors.get(module_key(*k)) {
+            t.modes[i] = match rc.colors.get(k.key()) {
                 Some(v) => ColorMode::parse(v),
                 None => ColorMode::Accent,
             };
@@ -309,7 +309,7 @@ fn main() {
         m
     };
 
-    let mut metrics = Metrics::new(&cfg.disk, cfg.top_processes as usize, &cfg.net_disabled, &cfg.disks_disabled);
+    let mut metrics = Metrics::new(&cfg.disk, cfg.process_rows(), &cfg.net_disabled, &cfg.disks_disabled);
     metrics.set_gpu_disabled(&cfg.gpu_disabled);
     metrics.proc_interval_ms = cfg.proc_update_ms;
     metrics.set_proc_filter(cfg.proc_show_system, cfg.proc_show_user);
@@ -345,7 +345,6 @@ fn main() {
     let widgets = widgets::build(&cfg.widgets);
     let mut popup = Popup::new(hinstance, "WinStatsPopup", backdrop::Opacity::from_config(&cfg.popup_opacity)).expect("popup window");
     popup.proc_filter = (cfg.proc_show_system, cfg.proc_show_user);
-    popup.mem_bar = cfg.mem_breakdown_bar;
     popup.gpu_by_vram = cfg.gpu_procs_by_vram;
     for key in &cfg.popup_more {
         popup.toggle_expand(key.clone());
@@ -568,7 +567,7 @@ impl App {
         let mut modes = [ColorMode::Accent; widgets::MODULE_COUNT];
         for (i, k) in widgets::MODULES.iter().enumerate() {
             // colours set per module win; then the style's own; then the accent
-            modes[i] = match self.cfg.colors.get(module_key(*k)) {
+            modes[i] = match self.cfg.colors.get(k.key()) {
                 Some(v) => ColorMode::parse(v),
                 None if self.cfg.utilization_colors && *k == Kind::Cpu => ColorMode::Utilization,
                 None if style.mono() => ColorMode::Mono,
@@ -631,7 +630,18 @@ impl App {
         } else {
             self.share = None;
         }
-        self.metrics.want_per_disk = self.share.is_some();
+        self.apply_prefs();
+    }
+
+    /// Hand the graph, colour and row settings to the windows that draw them, and let the
+    /// sampling know what they need.
+    fn apply_prefs(&mut self) {
+        let prefs = self.cfg.popup_prefs();
+        self.metrics.want_per_disk = self.share.is_some() || prefs.chart("disk") == "disks";
+        self.metrics.want_mem_parts = prefs.chart("mem") == "time";
+        self.metrics.set_top_n(self.cfg.process_rows());
+        self.charts.prefs = prefs.clone();
+        self.popup.prefs = prefs;
     }
 
     /// Draw the popup from whichever machine it shows.
@@ -782,7 +792,7 @@ impl App {
         }
         if self.popup.visible {
             if let Some(key) = self.popup.source.clone() {
-                self.remotes.request_details(&key, self.cfg.top_processes as usize);
+                self.remotes.request_details(&key, self.cfg.process_rows());
             }
         }
         if !self.fullscreen_hidden {
@@ -1120,7 +1130,7 @@ impl App {
                     }
                     self.metrics.begin_details()
                 }
-                Some(key) => self.remotes.request_details(&key, self.cfg.top_processes as usize),
+                Some(key) => self.remotes.request_details(&key, self.cfg.process_rows()),
             }
             self.render_popup(true);
         }
@@ -1278,7 +1288,7 @@ impl App {
         self.share = None;
         i18n::set_language(&self.cfg.language);
         self.widgets = widgets::build(&self.cfg.widgets);
-        self.metrics = Metrics::new(&self.cfg.disk, self.cfg.top_processes as usize, &self.cfg.net_disabled, &self.cfg.disks_disabled);
+        self.metrics = Metrics::new(&self.cfg.disk, self.cfg.process_rows(), &self.cfg.net_disabled, &self.cfg.disks_disabled);
         self.metrics.set_gpu_disabled(&self.cfg.gpu_disabled);
         self.metrics.proc_interval_ms = self.cfg.proc_update_ms;
         self.metrics.set_proc_filter(self.cfg.proc_show_system, self.cfg.proc_show_user);
@@ -1834,23 +1844,11 @@ const FONT_SIZES: &[(f32, &str)] = &[(0.85, "menu.small"), (1.0, "menu.normal"),
 /// colour submenu entries before the palette
 const COLOR_MODES: &[(&str, &str)] = &[("accent", "menu.accent"), ("utilization", "menu.by_utilisation"), ("mono", "menu.monochrome")];
 
-fn module_key(k: Kind) -> &'static str {
-    match k {
-        Kind::Cpu => "cpu",
-        Kind::Gpu => "gpu",
-        Kind::Npu => "npu",
-        Kind::Mem => "mem",
-        Kind::Disk => "disk",
-        Kind::Net => "net",
-        Kind::Battery => "battery",
-    }
-}
-
 /// Colour submenu for one module: modes first, then the palette.
 unsafe fn color_submenu(cfg: &Config, mi: usize, kind: Kind, dpi: u32) -> Option<HMENU> {
     unsafe {
         let sub = CreatePopupMenu().ok()?;
-        let current = cfg.colors.get(module_key(kind)).map(String::as_str).unwrap_or("accent");
+        let current = cfg.colors.get(kind.key()).map(String::as_str).unwrap_or("accent");
         let base = MENU_COLOR_BASE + mi * MENU_COLOR_STRIDE;
         color_entries(sub, base, current, cfg, dpi);
         Some(sub)
@@ -1922,7 +1920,7 @@ unsafe fn remote_menu(cfg: &Config, entries: &[RemoteEntry], dpi: u32, vertical:
                         if *kind != Kind::Battery {
                             let _ = AppendMenuW(ms, MF_SEPARATOR, 0, PCWSTR::null());
                             let cs = CreatePopupMenu().ok()?;
-                            let current = rc.and_then(|r| r.colors.get(module_key(*kind))).map(String::as_str).unwrap_or("accent");
+                            let current = rc.and_then(|r| r.colors.get(kind.key())).map(String::as_str).unwrap_or("accent");
                             let cb = base + RM_COLOR + mi * RM_COLOR_STRIDE;
                             color_entries(cs, cb, current, cfg, dpi);
                             menu_submenu(ms, cs, &t("menu.colour"));
@@ -2851,6 +2849,9 @@ impl App {
                 self.render_popup(false);
                 return;
             }
+            popup::Action::Settings => {
+                return;
+            }
             popup::Action::Track => {
                 // a click on a history chart: the charts in their own window, the popup steps back
                 if self.popup.source.is_none() {
@@ -2885,8 +2886,9 @@ impl App {
             }
             popup::Action::MemBar(bar) => {
                 self.cfg.mem_breakdown_bar = *bar;
+                self.cfg.charts.insert("mem".into(), if *bar { "bar" } else { "pie" }.into());
                 self.cfg.save();
-                self.popup.mem_bar = *bar;
+                self.apply_prefs();
                 // the bar is lower than the pie: size the window to it again
                 self.popup.relayout();
                 self.render_popup(false);
@@ -3151,7 +3153,7 @@ impl App {
                     widgets::PALETTE.get(entry - COLOR_MODES.len()).map(|p| p.0).unwrap_or("accent")
                 };
                 if let Some(rc) = self.cfg.remotes.get_mut(&key) {
-                    let mk = module_key(widgets::MODULES[mi]).to_string();
+                    let mk = widgets::MODULES[mi].key().to_string();
                     if value == "accent" {
                         rc.colors.remove(&mk);
                     } else {
@@ -3211,7 +3213,7 @@ impl App {
             }
             c if (MENU_TOP_BASE..MENU_TOP_BASE + TOP_COUNTS.len()).contains(&c) => {
                 self.cfg.top_processes = TOP_COUNTS[c - MENU_TOP_BASE];
-                self.metrics.set_top_n(self.cfg.top_processes as usize);
+                self.apply_prefs();
             }
             c if (MENU_CHART_BASE..MENU_CHART_BASE + CHART_WIDTHS.len()).contains(&c) => {
                 self.cfg.chart_width = CHART_WIDTHS[c - MENU_CHART_BASE].0;
@@ -3241,7 +3243,7 @@ impl App {
                 } else {
                     widgets::PALETTE.get(entry - COLOR_MODES.len()).map(|p| p.0).unwrap_or("accent")
                 };
-                let key = module_key(widgets::MODULES[mi]).to_string();
+                let key = widgets::MODULES[mi].key().to_string();
                 if value == "accent" {
                     self.cfg.colors.remove(&key);
                 } else {

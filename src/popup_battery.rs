@@ -4,7 +4,7 @@
 //! Every number says what it is: plain = measured by a sensor, "calc." = derived from measured
 //! values, "—" with "not reported" = the hardware does not tell. See `metrics::powerflow`.
 
-use super::{head, pct, sub, Action, Hit, Ui};
+use super::{head, pct, sub, Action, Extra, Hit, Ui};
 use crate::canvas::{Canvas, Color, FontSpec, FW_NORMAL, FW_SEMIBOLD};
 use crate::i18n::{t, tf};
 use crate::metrics::power::{Cell, HistPoint, MeterRole, SourceKind, Telemetry, HIST_STEP};
@@ -133,12 +133,10 @@ struct Palette {
     system: Color,
 }
 
-fn palette(light: bool) -> Palette {
-    if light {
-        Palette { charge: Color::rgb(0x10, 0x89, 0x3E), discharge: Color::rgb(0xC2, 0x5E, 0x00), system: Color::rgb(0x00, 0x5F, 0xB8) }
-    } else {
-        Palette { charge: Color::rgb(0x6C, 0xCB, 0x5F), discharge: Color::rgb(0xFC, 0xB0, 0x40), system: Color::rgb(0x60, 0xCD, 0xFF) }
-    }
+fn palette(ui: &Ui) -> Palette {
+    let (charge, discharge) = ui.colors();
+    let system = if ui.t.light { Color::rgb(0x00, 0x5F, 0xB8) } else { Color::rgb(0x60, 0xCD, 0xFF) };
+    Palette { charge, discharge, system }
 }
 
 /// "58.18 W": two decimals like the fuel gauge's mW resolution allows, fewer for big numbers.
@@ -218,43 +216,102 @@ pub fn draw(ui: &mut Ui, m: &MetricsData) {
     // the flow across the full width; below it two columns: what is measured and learned on
     // the left, what can be set and how it went on the right
     let hw = hw_names(m, tel);
-    diagram(ui, tel, &flow, level, earlier, &hw);
-    ui.space(10.0);
+    let parts = FlowParts::new(ui.t.light, tel, &flow, earlier, &hw);
+    match ui.prefs.chart("flow") {
+        "off" => {}
+        how if how != "flow" && parts.list.iter().any(|p| p.2.watts.is_some()) => parts_graph(ui, how, &parts),
+        _ => {
+            diagram(ui, &flow, level, &parts);
+            if ui.w >= ui.t.s(560.0) {
+                ui.space(10.0);
+            }
+        }
+    }
     let local = m.host.is_empty();
     let full_wh = {
         let f: u32 = tel.cells.iter().filter_map(|c| c.full_mwh).sum();
         (f > 0).then(|| f as f32 / 1000.0)
     };
-    let gap = ui.t.s(24.0);
+    let learning = tel.learning.as_ref().filter(|_| local);
+    let has_history = local || !m.power_history.is_empty();
+    // (key, shown at once, title, in the right column)
+    let mut list: Vec<(&'static str, bool, String)> = Vec::new();
+    if learning.is_some() {
+        list.push(("battery.model", false, t("power.model_title")));
+    }
+    if local && m.battery.is_some() {
+        list.push(("battery.standby", true, t("power.standby_title")));
+    }
+    if local {
+        list.push(("battery.quick", true, t("power.quick_title")));
+    }
+    if has_history {
+        list.push(("battery.parts", true, t("power.draw_history")));
+    }
+    let blocks = ui.blocks("more:battery", &list);
+    let block = |ui: &mut Ui, key: &str| match key {
+        // the passive model on machines that have one: what it has learned and still needs
+        "battery.model" => learning_section(ui, learning.unwrap(), tel.on_ac == Some(true)),
+        "battery.standby" => standby_section(ui, m),
+        "battery.quick" => quick_section(ui, m),
+        _ => draw_history(ui, &m.power_history, tel.at_unix, false, 136.0, draw_ceiling(Some(tel))),
+    };
+    let on_right = |key: &str| matches!(key, "battery.quick" | "battery.parts");
+    let first = |ui: &mut Ui| {
+        readings(ui, tel, local);
+        note(ui, tel, &flow, basis, has_earlier);
+    };
+    // a remote machine's history is what came while it was connected
+    let graph = |ui: &mut Ui| {
+        if has_history && ui.graph_on("hist") {
+            history(ui, &m.power_history, tel.at_unix, false, full_wh, (78.0, 96.0));
+        }
+    };
+    if ui.w < ui.t.s(560.0) {
+        // narrow: one below the other
+        first(ui);
+        graph(ui);
+        for key in blocks {
+            block(ui, key);
+        }
+        return;
+    }
+    let gap = ui.t.s(16.0);
     let w = (ui.w - gap) / 2;
     let top = ui.y;
     let h1 = column(ui, 0, w, top, &|ui| {
-        readings(ui, tel, local);
-        note(ui, tel, &flow, basis, has_earlier);
-        // the passive model on machines that have one: what it has learned and what it still needs
-        if let Some(l) = tel.learning.as_ref().filter(|_| local) {
-            learning_section(ui, l, tel.on_ac == Some(true));
-        }
-        if local {
-            standby_section(ui, m);
-        }
-        // a remote machine's history is what came while it was connected
-        if local || !m.power_history.is_empty() {
-            history(ui, &m.power_history, tel.at_unix, false, full_wh, (64.0, 72.0));
+        first(ui);
+        for key in blocks.iter().filter(|k| !on_right(k)) {
+            block(ui, key);
         }
     });
-    // the right column: what can be set
+    // the right column: what can be set, and how it went
     let h2 = column(ui, w + gap, w, top, &|ui| {
-        if local {
-            quick_section(ui, m);
-            ui.space(6.0);
-            link(ui, &t("power.open_settings"), "ms-settings:powersleep");
+        let (quick, parts): (Vec<&str>, Vec<&str>) = blocks.iter().copied().filter(|k| on_right(k)).partition(|k| *k == "battery.quick");
+        for key in quick {
+            block(ui, key);
         }
-        if local || !m.power_history.is_empty() {
-            draw_history(ui, &m.power_history, tel.at_unix, false, 136.0, draw_ceiling(Some(tel)));
+        graph(ui);
+        for key in parts {
+            block(ui, key);
         }
     });
     ui.y = top + h1.max(h2);
+}
+
+/// A battery graph alone, as the settings picture it.
+pub(super) fn picture(ui: &mut Ui, group: &str, m: &MetricsData) {
+    let Some(tel) = m.power_tel.as_deref() else { return };
+    if group == "hist" {
+        history(ui, &m.power_history, tel.at_unix, false, None, (66.0, 66.0));
+        return;
+    }
+    let flow = powerflow::flow(tel);
+    let parts = FlowParts::new(ui.t.light, tel, &flow, None, &HwNames::default());
+    match ui.prefs.chart("flow") {
+        "flow" => diagram(ui, &flow, tel.level, &parts),
+        how => parts_graph(ui, how, &parts),
+    }
 }
 
 /// One column of the popup: drawn on its own canvas, then copied in at `x` (its clicks and
@@ -264,45 +321,23 @@ fn column(ui: &mut Ui, x: i32, w: i32, top: i32, f: &dyn Fn(&mut Ui)) -> i32 {
     // as tall as the room left on the popup's canvas (a column cannot draw past it anyway)
     c.resize(w, (ui.c.h - top).max(ui.t.s(200.0)));
     c.clear();
-    let (hits, tips, used) = {
-        let mut col = Ui {
-            c: &mut c,
-            t: ui.t,
-            w,
-            y: 0,
-            hover: None,
-            pie: None,
-            tips: Vec::new(),
-            hits: Vec::new(),
-            icons: &mut *ui.icons,
-            indent: 0,
-            locks: &mut *ui.locks,
-            frozen: &mut *ui.frozen,
-            expanded: ui.expanded,
-            proc_filter: ui.proc_filter,
-            mem_bar: ui.mem_bar,
-            gpu_by_vram: ui.gpu_by_vram,
-            charts: Vec::new(),
-            last_chart: (0, 0, 0, 0),
-            ages: ui.ages,
-            mouse: ui.mouse.map(|(mx, my)| (mx - x, my - top)),
-            copied: ui.copied.clone(),
-            anim: None,
-            anim_bg: Vec::new(),
-            phase: ui.phase,
-            max_rows: None,
-            ping_edit: None,
-            flipped: ui.flipped,
-            fold_open: false,
-            fold: Vec::new(),
-            order: ui.order,
-            drag: None,
-            frows: Vec::new(),
-        };
+    let items = std::mem::take(&mut ui.items);
+    let (hits, tips, frows, items, used) = {
+        let mut col = Ui::new(&mut c, ui.t, w, &mut *ui.icons, &mut *ui.locks, &mut *ui.frozen, ui.expanded, ui.flipped, ui.order, ui.prefs);
+        col.kind = ui.kind;
+        col.items = items;
+        col.ages = ui.ages;
+        col.samples = ui.samples;
+        col.mouse = ui.mouse.map(|(mx, my)| (mx - x, my - top));
+        col.copied = ui.copied.clone();
+        col.phase = ui.phase;
+        col.drag = ui.drag.as_ref().map(|(k, y)| (k.clone(), y - top));
         f(&mut col);
-        (col.hits, col.tips, col.y)
+        (col.hits, col.tips, col.frows, col.items, col.y)
     };
+    ui.items = items;
     ui.c.blit_rect(&c, 0, 0, w, used, x, top);
+    ui.frows.extend(frows.into_iter().map(|(k, y, h)| (k, y + top, h)));
     ui.hits.extend(hits.into_iter().map(|mut h| {
         h.x += x;
         h.y += top;
@@ -484,12 +519,12 @@ fn card_frame(ui: &mut Ui, (x, y, w, h): (i32, i32, i32, i32), radius_dip: f32) 
 /// measurement.
 fn node(ui: &mut Ui, rect: (i32, i32, i32, i32), kind: Icon, shown: &Shown, caption: &str, col: Color, value_dip: f32) {
     let (x, y, w, h) = rect;
-    card_frame(ui, rect, 8.0);
+    card_frame(ui, rect, 4.0);
     let fv = ui.font(value_dip, FW_SEMIBOLD);
-    let fc = ui.font(9.5, FW_NORMAL);
-    let fq = ui.font(8.5, FW_NORMAL);
+    let fc = ui.font(12.0, FW_NORMAL);
+    let fq = ui.font(12.0, FW_NORMAL);
     let icon_h = ui.t.s(15.0);
-    let gap = ui.t.s(4.0);
+    let gap = ui.t.s(8.0);
     let inner = w - ui.t.s(6.0);
     let (vw, vh) = ui.c.measure_text(&shown.value, fv);
     let (_, ch) = ui.c.measure_text(caption, fc);
@@ -600,35 +635,27 @@ pub fn hw_names(m: &MetricsData, tel: &Telemetry) -> HwNames {
     HwNames { cpu: short_hw(&m.cpu_name), gpu, dgpus, ram, ssd, wifi, screens }
 }
 
-/// A component card in the third column: dot and name, what it is below, the value right.
-fn part_card(ui: &mut Ui, rect: (i32, i32, i32, i32), name: &str, role: &str, shown: &Shown, col: Color) {
+/// A component card in the third column: a mark in the colour of its band, what it is, and under
+/// that the value with what kind of value it is and the hardware's name.
+fn part_card(ui: &mut Ui, rect: (i32, i32, i32, i32), what: &str, detail: &str, shown: &Shown, col: Color) {
     let (x, y, w, h) = rect;
-    card_frame(ui, rect, 6.0);
-    let pad = ui.t.s(7.0);
-    let fn_ = ui.font(9.5, FW_SEMIBOLD);
-    let fr = ui.font(8.0, FW_NORMAL);
-    let fv = ui.font(12.5, FW_SEMIBOLD);
-    let fq = ui.font(7.5, FW_NORMAL);
-    // the value right, its quality tag under it
+    card_frame(ui, rect, 4.0);
+    let f = ui.font(12.0, FW_NORMAL);
+    let fv = ui.font(14.0, FW_SEMIBOLD);
+    let (_, lh) = ui.c.measure_text("Xg", f);
     let (vw, vh) = ui.c.measure_text(&shown.value, fv);
-    let qh = shown.quality.as_ref().map_or(0, |q| ui.c.measure_text(q, fq).1);
-    let vtop = y + (h - vh - qh).max(0) / 2;
-    ui.c.draw_text(&shown.value, x + w - pad - vw, vtop, fv, if shown.dim { ui.t.dim } else { ui.t.text });
-    if let Some(q) = &shown.quality {
-        let qw = ui.c.measure_text(q, fq).0;
-        ui.c.draw_text(q, x + w - pad - qw, vtop + vh, fq, ui.t.dim.alpha(0.8));
-    }
-    // name and role left
-    let (_, nh) = ui.c.measure_text("Xg", fn_);
-    let rh = if role.is_empty() { 0 } else { ui.c.measure_text("Xg", fr).1 };
-    let top = y + (h - nh - rh).max(0) / 2;
-    let dot = ui.t.s(3.0) as f32;
-    ui.c.fill_circle((x + pad) as f32 + dot, top as f32 + nh as f32 / 2.0, dot, if shown.watts.is_some() { col } else { col.alpha(0.4) });
-    let lx = x + pad + ui.t.s(10.0);
-    let maxw = x + w - pad - vw - ui.t.s(8.0) - lx;
-    ui.clipped(name, lx, top, maxw, fn_, ui.t.text);
-    if !role.is_empty() {
-        ui.clipped(role, lx, top + nh, maxw, fr, ui.t.dim);
+    let top = y + (h - lh - vh) / 2;
+    let bar = ui.t.s(3.0);
+    let bh = (h - ui.t.s(20.0)).max(ui.t.s(14.0));
+    ui.c.fill_round_rect(x + ui.t.s(11.0), y + (h - bh) / 2, bar, bh, bar as f32 / 2.0, if shown.watts.is_some() { col } else { col.alpha(0.4) });
+    let lx = x + ui.t.s(23.0);
+    let maxw = x + w - ui.t.s(8.0) - lx;
+    ui.clipped(what, lx, top, maxw, f, ui.t.dim);
+    ui.c.draw_text(&shown.value, lx, top + lh, fv, if shown.dim && shown.watts.is_none() { ui.t.dim } else { ui.t.text });
+    let more: Vec<&str> = [shown.quality.as_deref().unwrap_or(""), detail].into_iter().filter(|s| !s.is_empty()).collect();
+    if !more.is_empty() {
+        let mx = lx + vw + ui.t.s(4.0);
+        ui.clipped(&format!("\u{00B7} {}", more.join(" \u{00B7} ")), mx, top + lh + (vh - lh) / 2, x + w - ui.t.s(8.0) - mx, f, ui.t.dim);
     }
 }
 
@@ -688,8 +715,22 @@ fn part_colors(light: bool) -> [Color; 6] {
     }
 }
 
-fn diagram(ui: &mut Ui, tel: &Telemetry, f: &Flow, level: Option<f32>, earlier: Option<(f32, String)>, hw: &HwNames) {
-    let p = palette(ui.t.light);
+/// The numbers of the diagram: what the adapter gives, what the battery takes or gives, what the
+/// machine draws and which part takes how much.
+struct FlowParts {
+    adapter: Shown,
+    battery: Shown,
+    system: Shown,
+    on_ac: bool,
+    discharging: bool,
+    /// the system's draw is an estimate or a floor
+    soft: bool,
+    /// (what it is, which one or what it holds, value, colour, tooltip)
+    list: Vec<(String, String, Shown, Color, String)>,
+}
+
+impl FlowParts {
+    fn new(light: bool, tel: &Telemetry, f: &Flow, earlier: Option<(f32, String)>, hw: &HwNames) -> Self {
     let chip = chip(tel);
     let dgpu_w: f32 = hw.dgpus.iter().filter_map(|d| d.2).sum();
     let basis = match system_basis(tel, f, chip.total) {
@@ -734,9 +775,9 @@ fn diagram(ui: &mut Ui, tel: &Telemetry, f: &Flow, level: Option<f32>, earlier: 
             _ => Shown::unknown(),
         }),
     };
-    let pc = part_colors(ui.t.light);
-    // (name, what it is, value, colour, tooltip); the name is the hardware where it is known
-    let named = |hwname: &str, role: String| if hwname.is_empty() { (role, String::new()) } else { (hwname.to_string(), role) };
+    let pc = part_colors(light);
+    // (what it is, which one or what it holds, value, colour, tooltip)
+    let named = |hwname: &str, role: String| (role, hwname.to_string());
     // the rest of the machine: what it holds on this one
     let others: Vec<&str> = [hw.ram.as_str(), hw.ssd.as_str(), hw.wifi.as_str()].into_iter().filter(|s| !s.is_empty()).collect();
     let others = others.join(" \u{00B7} ");
@@ -766,8 +807,8 @@ fn diagram(ui: &mut Ui, tel: &Telemetry, f: &Flow, level: Option<f32>, earlier: 
             (None, Some(0)) => Shown { value: t("power.dgpu_awake"), quality: Some(t("power.not_read")), dim: true, watts: None },
             _ => Shown::unknown(),
         };
-        let green = if ui.t.light { Color::rgb(0x3E, 0x7A, 0x00) } else { Color::rgb(0x8C, 0xD1, 0x3C) };
-        parts.push((name.clone(), t("power.role_dgpu"), shown, green, t("power.tip_dgpu")));
+        let green = if light { Color::rgb(0x3E, 0x7A, 0x00) } else { Color::rgb(0x8C, 0xD1, 0x3C) };
+        parts.push((t("power.role_dgpu"), name.clone(), shown, green, t("power.tip_dgpu")));
     }
     if let Some(r) = rest {
         // once learned: the screens and the conversion losses as the model has them, the rest up
@@ -794,31 +835,44 @@ fn diagram(ui: &mut Ui, tel: &Telemetry, f: &Flow, level: Option<f32>, earlier: 
             }
         }
     }
+        FlowParts { adapter, battery, system, on_ac, discharging, soft, list: parts }
+    }
+}
 
+/// The bands from the source over the battery and the system to the parts.
+fn diagram(ui: &mut Ui, f: &Flow, level: Option<f32>, parts: &FlowParts) {
+    let _ = f;
+    let p = palette(ui);
+    let FlowParts { adapter, battery, system, on_ac, discharging, soft, list: parts } = parts;
+    let (on_ac, discharging, soft) = (*on_ac, *discharging, *soft);
+    if !parts.is_empty() && ui.w < ui.t.s(560.0) {
+        narrow_diagram(ui, system, parts);
+        return;
+    }
     let three = !parts.is_empty();
     // the diagram grows with the number of parts (a card needs about 40 DIP)
-    let h = if three { ui.t.s(176.0).max(ui.t.s(40.0) * parts.len() as i32 + ui.t.s(6.0) * (parts.len() as i32 - 1)) } else { ui.t.s(132.0) };
+    let h = if three { ui.t.s(250.0).max(ui.t.s(44.0) * parts.len() as i32 + ui.t.s(8.0) * (parts.len() as i32 - 1)) } else { ui.t.s(176.0) };
     let top = ui.y;
     let th = ui.t;
     let s = |v: f32| th.s(v);
     // columns: source | (battery, system) | parts
-    let (w1, w2, w3) = if three { (s(86.0), s(90.0), s(240.0)) } else { (s(100.0), s(100.0), 0) };
+    let (w1, w2, w3) = if three { (s(130.0), s(130.0), s(230.0)) } else { (s(120.0), s(120.0), 0) };
     let x2 = if three { w1 + (ui.w - w1 - w2 - w3) / 2 } else { ui.w - w2 };
     let x3 = ui.w - w3;
-    let value_dip = if three { 14.5 } else { 17.0 };
+    let value_dip = 20.0;
     let gap_v = s(8.0);
     // part cards: height each
     let n_parts = parts.len() as i32;
-    let part_gap = s(6.0);
-    let ph = if three { ((h - part_gap * (n_parts - 1)) / n_parts).min(s(46.0)) } else { 0 };
+    let part_gap = s(8.0);
+    let ph = if three { ((h - part_gap * (n_parts - 1)) / n_parts).min(s(44.0)) } else { 0 };
     // scale: the largest flow fills about half the height, but no band may get thicker than
     // the card it ends at (a 60 W laptop otherwise overflows the part cards), and the bands
     // leaving a card must stack within it; one scale for both stages
     let biggest = [adapter.watts, battery.watts, system.watts].iter().flatten().fold(20.0f32, |m, v| m.max(*v));
     let max_t = h as f32 * 0.5;
     let mut px_per_w = max_t / biggest;
-    let src_h = if three { s(112.0) } else { h };
-    let sys_h = if !three { h } else if on_ac { h - s(62.0) - gap_v } else { s(112.0) };
+    let src_h = if three { s(158.0) } else { h };
+    let sys_h = if !three { h } else if on_ac { h - s(108.0) - gap_v } else { s(158.0) };
     let fit = |px: f32, room: f32, w: f32| if w > 0.05 { px.min(room / w) } else { px };
     px_per_w = fit(px_per_w, src_h as f32 * 0.85, battery.watts.unwrap_or(0.0).abs() + system.watts.unwrap_or(0.0));
     px_per_w = fit(px_per_w, sys_h as f32 * 0.85, system.watts.unwrap_or(0.0).max(parts.iter().filter_map(|p| p.2.watts).sum()));
@@ -833,24 +887,24 @@ fn diagram(ui: &mut Ui, tel: &Telemetry, f: &Flow, level: Option<f32>, earlier: 
     let src = (0, top + (h - src_h) / 2, w1, src_h);
     let sys_rect;
     if on_ac {
-        let bh = if three { s(62.0) } else { (h - gap_v) / 2 };
+        let bh = if three { s(108.0) } else { (h - gap_v) / 2 };
         let brect = (x2, top, w2, bh);
         sys_rect = (x2, top + bh + gap_v, w2, h - bh - gap_v);
         let text = ui.t.text;
-        node(ui, src, Icon::Plug, &adapter, &t("power.adapter"), text, value_dip);
+        node(ui, src, Icon::Plug, adapter, &t("power.adapter"), text, value_dip);
         let (bcap, bcol) = if discharging { (t("power.from_battery"), p.discharge) } else { (t("power.into_battery"), p.charge) };
-        node(ui, brect, Icon::Battery(level), &battery, &bcap, bcol, value_dip);
-        node(ui, sys_rect, Icon::Laptop, &system, &t("power.system"), p.system, value_dip);
+        node(ui, brect, Icon::Battery(level), battery, &bcap, bcol, value_dip);
+        node(ui, sys_rect, Icon::Laptop, system, &t("power.system"), p.system, value_dip);
         let l = [
             Link { to_mid: (brect.1 + brect.3 / 2) as f32, watts: battery.watts, color: bcol, reverse: discharging, soft: false },
             Link { to_mid: (sys_rect.1 + sys_rect.3 / 2) as f32, watts: system.watts, color: p.system, reverse: false, soft },
         ];
         links(ui, w1 as f32, x2 as f32, mid, &l, px_per_w, max_t, &mut bands);
     } else {
-        let sh = if three { s(112.0) } else { h };
+        let sh = if three { s(158.0) } else { h };
         sys_rect = (x2, top + (h - sh) / 2, w2, sh);
-        node(ui, src, Icon::Battery(level), &battery, &t("power.from_battery"), p.discharge, value_dip);
-        node(ui, sys_rect, Icon::Laptop, &system, &t("power.system"), p.system, value_dip);
+        node(ui, src, Icon::Battery(level), battery, &t("power.from_battery"), p.discharge, value_dip);
+        node(ui, sys_rect, Icon::Laptop, system, &t("power.system"), p.system, value_dip);
         let l = [Link { to_mid: (sys_rect.1 + sys_rect.3 / 2) as f32, watts: system.watts.or(battery.watts), color: p.discharge, reverse: false, soft: false }];
         links(ui, w1 as f32, x2 as f32, mid, &l, px_per_w, max_t, &mut bands);
     }
@@ -859,7 +913,7 @@ fn diagram(ui: &mut Ui, tel: &Telemetry, f: &Flow, level: Option<f32>, earlier: 
         let used = ph * n + g * (n - 1);
         let mut y = top + (h - used) / 2;
         let mut l = Vec::new();
-        for (name, role, shown, col, tip) in &parts {
+        for (name, role, shown, col, tip) in parts {
             part_card(ui, (x3, y, w3, ph), name, role, shown, *col);
             ui.tips_for_rect(x3, y, w3, ph, tip.clone());
             l.push(Link { to_mid: (y + ph / 2) as f32, watts: shown.watts, color: *col, reverse: false, soft: shown.dim });
@@ -878,82 +932,177 @@ fn diagram(ui: &mut Ui, tel: &Telemetry, f: &Flow, level: Option<f32>, earlier: 
     ui.y = top + h;
 }
 
+/// The parts beside one box with the total: the diagram where three columns have no room.
+fn narrow_diagram(ui: &mut Ui, system: &Shown, parts: &[(String, String, Shown, Color, String)]) {
+    ui.card(|ui| {
+        let s = |v: f32| ui.t.s(v);
+        let row = s(25.0);
+        let h = (row * parts.len() as i32).max(s(90.0));
+        let h = if ui.bare { s(134.0) } else { h };
+        let row = h / parts.len() as i32;
+        let (x0, top, w) = (ui.x0, ui.y + s(3.0), ui.w);
+        let (bw, bh, lw) = (s(64.0), s(80.0), s(162.0));
+        let by = top + (h - bh) / 2;
+        ui.c.stroke_round_rect_r(x0, by, bw, bh, s(4.0) as f32, ui.t.text.alpha(0.35));
+        let fv = ui.font(14.0, FW_SEMIBOLD);
+        let (vw, vh) = ui.c.measure_text(&system.value, fv);
+        ui.clipped(&system.value, x0 + ((bw - vw) / 2).max(s(3.0)), by + (bh - vh) / 2, bw - s(6.0), fv, ui.t.text);
+        let x1 = x0 + w - lw;
+        let (f, fb) = (ui.font(12.0, FW_NORMAL), ui.font(12.0, FW_SEMIBOLD));
+        let mut l = Vec::new();
+        for (i, (what, _, shown, col, tip)) in parts.iter().enumerate() {
+            let y = top + row * i as i32;
+            let (vw, th) = ui.c.measure_text(&shown.value, fb);
+            let ty = y + (row - th) / 2;
+            ui.c.fill_round_rect(x1 + s(2.0), y + s(4.0), s(3.0), row - s(8.0), s(1.5) as f32, *col);
+            ui.c.draw_text(&shown.value, x0 + w - vw, ty, fb, ui.t.text);
+            ui.clipped(what, x1 + s(9.0), ty, lw - vw - s(13.0), f, ui.t.text);
+            if !ui.bare {
+                ui.tips_for_rect(x1, y, lw, row, tip.clone());
+            }
+            l.push(Link { to_mid: (y + row / 2) as f32, watts: shown.watts, color: *col, reverse: false, soft: shown.dim });
+        }
+        let total: f32 = parts.iter().filter_map(|p| p.2.watts).sum();
+        let gaps = s(3.0) as f32 * parts.len() as f32;
+        let mut bands = Vec::new();
+        let max_t = row as f32 * 0.8;
+        let biggest = parts.iter().filter_map(|p| p.2.watts).fold(0.1f32, f32::max);
+        let px = ((bh as f32 - gaps).max(4.0) / total.max(0.1)).min(max_t / biggest);
+        links(ui, (x0 + bw) as f32, x1 as f32, (by + bh / 2) as f32, &l, px, max_t, &mut bands);
+        let a = FlowAnim { x: x0, y: top, w, h, bands };
+        if ui.bare {
+            paint_bands(ui.c, &a, 0.0);
+        } else if !a.bands.is_empty() {
+            // the card comes under the content later: the frames copy what is there by then
+            paint_bands(ui.c, &a, 0.0);
+        }
+        ui.y = top + h + ui.t.s(4.0);
+    });
+}
+
+/// The parts of the draw as a bar, as columns or as a ring.
+fn parts_graph(ui: &mut Ui, how: &str, parts: &FlowParts) {
+    let total: f32 = parts.list.iter().filter_map(|p| p.2.watts).sum::<f32>().max(0.01);
+    let rows: Vec<(String, String, f32, Color)> = parts.list.iter().filter_map(|(what, _, s, c, _)| s.watts.map(|w| (what.clone(), s.value.clone(), w / total, *c))).collect();
+    let lead = |ui: &mut Ui| {
+        if !ui.bare {
+            ui.big_value(&t("power.system"), &parts.system.value, ui.t.text);
+            ui.space(6.0);
+        }
+    };
+    ui.card(|ui| {
+        match how {
+            "bar" => {
+                lead(ui);
+                if ui.bare {
+                    ui.space(8.0);
+                }
+                let (x0, y, w, h) = (ui.x0, ui.y, ui.w, ui.t.s(18.0));
+                let r = ui.t.s(4.0) as f32;
+                let gap = ui.t.s(1.5).max(1);
+                let mut at = 0.0;
+                for (i, (.., share, c)) in rows.iter().enumerate() {
+                    let from = x0 + (w as f32 * at) as i32;
+                    at += share;
+                    let to = if i + 1 == rows.len() { x0 + w } else { x0 + (w as f32 * at) as i32 - gap };
+                    ui.c.fill_round_rect_cols(x0, y, w, h, r, from, to, *c);
+                }
+                ui.y = y + h + ui.t.s(8.0);
+                ui.part_rows(&rows);
+            }
+            "columns" => {
+                lead(ui);
+                let max = rows.iter().map(|r| r.2).fold(0.01f32, f32::max);
+                for (name, value, share, c) in &rows {
+                    if ui.bare {
+                        let f = ui.font(12.0, FW_NORMAL);
+                        let (x0, y, left, h) = (ui.x0, ui.y, ui.w * 2 / 5, ui.t.s(23.0));
+                        ui.clipped(name, x0, y + ui.t.s(3.0), left - ui.t.s(8.0), f, ui.t.text);
+                        ui.c.fill_round_rect(x0 + left, y + ui.t.s(5.0), ((ui.w - left) as f32 * share / max) as i32, ui.t.s(12.0), ui.t.s(3.0) as f32, *c);
+                        ui.y += h;
+                        continue;
+                    }
+                    ui.bar_row(name, share / max, value, *c);
+                }
+            }
+            _ => ui.pie(&rows, Some(&parts.system.value)),
+        }
+        // on the adapter: what it gives and what goes into the battery
+        if !ui.bare && parts.on_ac {
+            ui.divider();
+            ui.row(&t("power.adapter"), &parts.adapter.value);
+            ui.row(&t(if parts.discharging { "power.from_battery" } else { "power.into_battery" }), &parts.battery.value);
+        }
+    });
+}
+
 /// Label | small tag | value, the tag naming calculated values.
 fn row(ui: &mut Ui, label: &str, tag: Option<&str>, value: &str) {
     ui.proc_row(label, tag, value);
 }
 
 fn readings(ui: &mut Ui, tel: &Telemetry, local: bool) {
+    let text = ui.t.text;
     let calc = t("power.calculated");
     if local && tel.at_unix > 0 {
-        row(ui, &t("power.read_at"), None, &clock(tel.at_unix));
+        ui.frow("battery.read_at", false, &t("power.read_at"), &clock(tel.at_unix), text);
     }
     if let Some(mv) = tel.voltage_mv() {
-        row(ui, &t("power.voltage"), None, &format!("{:.2} V", mv as f32 / 1000.0));
+        ui.frow("battery.voltage", true, &t("power.voltage"), &format!("{:.2} V", mv as f32 / 1000.0), text);
     }
     if let Some(ma) = tel.current_ma() {
-        row(ui, &t("power.current"), Some(&calc), &format!("{:.2} A", ma as f32 / 1000.0));
+        ui.frow_x("battery.current", true, &t("power.current"), &format!("{:.2} A", ma as f32 / 1000.0), text, Extra::Tag(calc, String::new()));
     }
     if let (Some(now), Some(full)) = (tel.capacity_mwh(), tel.full_mwh()) {
-        row(ui, &t("popup.capacity"), None, &format!("{:.1} / {:.1} Wh", now as f32 / 1000.0, full as f32 / 1000.0));
+        ui.frow("battery.capacity", true, &t("popup.capacity"), &format!("{:.1} / {:.1} Wh", now as f32 / 1000.0, full as f32 / 1000.0), text);
     }
     if let (Some(h), Some(design)) = (tel.health(), tel.design_mwh()) {
-        let start = ui.y;
-        row(ui, &t("power.health"), None, &format!("{} \u{00B7} {:.1} Wh", pct(h), design as f32 / 1000.0));
-        ui.hover_tip(start, t("power.health_tip"));
+        ui.frow_x("battery.health", true, &t("power.health"), &format!("{} \u{00B7} {:.1} Wh", pct(h), design as f32 / 1000.0), text, Extra::Tip(t("power.health_tip")));
     }
     if let Some(c) = tel.cycles() {
-        row(ui, &t("popup.cycles"), None, &c.to_string());
+        ui.frow("battery.cycles", true, &t("popup.cycles"), &c.to_string(), text);
     }
     if let Some(c) = tel.temp_c() {
-        let text = if ui.t.temp_f { format!("{:.0} \u{00B0}F", c * 9.0 / 5.0 + 32.0) } else { format!("{c:.0} \u{00B0}C") };
-        row(ui, &t("power.temperature"), None, &text);
+        let temp = if ui.t.temp_f { format!("{:.0} \u{00B0}F", c * 9.0 / 5.0 + 32.0) } else { format!("{c:.0} \u{00B0}C") };
+        ui.frow("battery.temperature", true, &t("power.temperature"), &temp, text);
     }
     if let Some((kind, max_ma)) = tel.source {
-        let mut text = match kind {
+        let mut value = match kind {
             SourceKind::Ac => t("power.source_ac"),
             SourceKind::Usb => t("power.source_usb"),
             SourceKind::Wireless => t("power.source_wireless"),
         };
         if let Some(w) = tel.source_w {
-            text.push_str(&format!(" \u{00B7} {w} W"));
+            value.push_str(&format!(" \u{00B7} {w} W"));
         }
         if let Some(ma) = max_ma {
-            text.push_str(&format!(" \u{00B7} {}", tf("power.max_current", &[("a", &format!("{:.2}", ma as f32 / 1000.0))])));
+            value.push_str(&format!(" \u{00B7} {}", tf("power.max_current", &[("a", &format!("{:.2}", ma as f32 / 1000.0))])));
         }
-        row(ui, &t("power.charger"), None, &text);
+        ui.frow("battery.charger", true, &t("power.charger"), &value, text);
     }
     // energy meters: shown on their own, never folded into the flows above
     for mc in if tel.meters_avg.is_empty() { &tel.meters } else { &tel.meters_avg } {
-        let label = match mc.role {
-            MeterRole::Platform => t("power.platform"),
-            MeterRole::CpuPackage => t("power.cpu_package"),
+        let (key, label) = match mc.role {
+            MeterRole::Platform => ("battery.platform", t("power.platform")),
+            MeterRole::CpuPackage => ("battery.cpu_package", t("power.cpu_package")),
             MeterRole::Other => continue,
         };
-        let start = ui.y;
-        row(ui, &label, Some("EMI"), &watts(mc.watts));
-        ui.hover_tip(start, tf("power.meter_tip", &[("name", &mc.name)]));
+        ui.frow_x(key, true, &label, &watts(mc.watts), text, Extra::Tag("EMI".into(), tf("power.meter_tip", &[("name", &mc.name)])));
     }
     if local {
-        let start = ui.y;
-        let on = tel.saver;
-        let value = if on { t("power.on") } else { t("power.off") };
-        let f = ui.font(11.0, FW_NORMAL);
-        let (vw, h) = ui.c.measure_text(&value, f);
-        ui.clipped(&t("power.energy_saver"), 0, ui.y, ui.w - vw - ui.t.s(8.0), f, ui.t.dim);
-        ui.c.draw_text(&value, ui.w - vw, ui.y, f, if on { palette(ui.t.light).discharge } else { ui.t.text });
-        ui.y += h + ui.t.s(3.0);
-        ui.clickable(start, Action::OpenUri("ms-settings:batterysaver".into()));
-        ui.hover_tip(start, t("power.open_settings"));
+        let value = if tel.saver { t("power.on") } else { t("power.off") };
+        let color = if tel.saver { palette(ui).discharge } else { text };
+        ui.frow_x("battery.saver", true, &t("power.energy_saver"), &value, color, Extra::Link("ms-settings:batterysaver", t("power.open_settings")));
     }
+    ui.fold_card("more:battery");
     if let Some(cell) = tel.cells.first() {
         let parts: Vec<String> = [cell.name.clone(), cell.manufacturer.clone(), cell.chemistry.clone()].into_iter().filter(|s| !s.is_empty()).collect();
         if !parts.is_empty() {
-            let mut text = parts.join(" \u{00B7} ");
+            let mut line = parts.join(" \u{00B7} ");
             if tel.cells.len() > 1 {
-                text.push_str(&format!(" (+{})", tel.cells.len() - 1));
+                line.push_str(&format!(" (+{})", tel.cells.len() - 1));
             }
-            ui.info_row(&[(text, None)], "", ui.t.dim);
+            ui.info_row(&[(line, None)], "", ui.t.dim);
         }
     }
 }
@@ -970,9 +1119,9 @@ fn note(ui: &mut Ui, tel: &Telemetry, f: &Flow, basis: SystemBasis, earlier: boo
         _ if matches!(f.system, Reading::Unavailable) => "power.note_ac_unknown",
         _ => "power.note_ac_meter",
     };
-    ui.space(4.0);
-    let f = ui.font(9.5, FW_NORMAL);
-    wrap(ui, &t(key), f, ui.t.dim.alpha(0.85));
+    let f = ui.font(12.0, FW_NORMAL);
+    wrap(ui, &t(key), f, ui.t.dim);
+    ui.space(6.0);
 }
 
 /// readings older than this are not shown: the load has surely changed
@@ -1012,13 +1161,13 @@ pub(super) fn wrap(ui: &mut Ui, text: &str, f: FontSpec, color: Color) {
         if line.is_empty() || ui.c.measure_text(&candidate, f).0 <= ui.w {
             line = candidate;
         } else {
-            ui.c.draw_text(&line, 0, ui.y, f, color);
+            ui.c.draw_text(&line, ui.x0, ui.y, f, color);
             ui.y += h;
             line = word;
         }
     }
     if !line.is_empty() {
-        ui.c.draw_text(&line, 0, ui.y, f, color);
+        ui.c.draw_text(&line, ui.x0, ui.y, f, color);
         ui.y += h;
     }
     ui.space(2.0);
@@ -1036,10 +1185,10 @@ fn clock(at_unix: u64) -> String {
 
 /// A right-aligned accent link.
 fn link(ui: &mut Ui, text: &str, uri: &str) {
-    let f = ui.font(10.5, FW_NORMAL);
+    let f = ui.font(12.0, FW_NORMAL);
     let start = ui.y;
-    let (_, h) = ui.c.draw_text(text, 0, ui.y, f, ui.t.accent);
-    ui.y += h + ui.t.s(2.0);
+    let (_, h) = ui.c.draw_text(text, ui.x0, ui.y, f, ui.t.accent);
+    ui.y += h + ui.t.s(4.0);
     ui.clickable(start, Action::OpenUri(uri.to_string()));
 }
 
@@ -1047,37 +1196,45 @@ fn link(ui: &mut Ui, text: &str, uri: &str) {
 
 /// A small dim caption above a control.
 fn caption(ui: &mut Ui, text: &str) {
-    let f = ui.font(10.0, FW_NORMAL);
-    let (_, h) = ui.c.draw_text_clipped(text, 0, ui.y, ui.w, f, ui.t.dim);
-    ui.y += h + ui.t.s(3.0);
+    let f = ui.font(14.0, FW_NORMAL);
+    let (_, h) = ui.c.draw_text_clipped(text, ui.x0, ui.y, ui.w, f, ui.t.text);
+    ui.y += h + ui.t.s(6.0);
 }
 
 /// Keep awake, screen-off timeouts.
 fn quick_section(ui: &mut Ui, m: &MetricsData) {
-    use super::cards::segmented;
+    use super::cards::{segmented, switch};
     use crate::metrics::quick::{minutes, SCREEN_CHOICES};
     ui.section(&t("power.quick_title"));
-    caption(ui, &t("power.awake_title"));
-    segmented(ui, &[
-        (t("power.off"), !m.keep_awake, Some(Action::KeepAwake(false)), t("power.awake_tip")),
-        (t("power.on"), m.keep_awake, Some(Action::KeepAwake(true)), t("power.awake_tip")),
-    ]);
-    ui.space(4.0);
-    if let Some((ac, dc)) = m.screen_off {
-        for (on_ac, cur, key) in [(true, ac, "power.screen_ac"), (false, dc, "power.screen_dc")] {
-            let mut cap = t(key);
-            if !SCREEN_CHOICES.contains(&cur) {
-                cap = format!("{cap} \u{00B7} {}", tf("power.screen_now", &[("min", &minutes(cur).to_string())]));
+    ui.card(|ui| {
+        let start = ui.y;
+        let f = ui.font(14.0, FW_NORMAL);
+        let h = ui.t.s(24.0);
+        let th = ui.c.measure_text("Xg", f).1;
+        let sw = ui.t.s(40.0);
+        ui.clipped(&t("power.awake_title"), ui.x0, start + (h - th) / 2, ui.w - sw - ui.t.s(8.0), f, ui.t.text);
+        switch(ui.c, ui.t, ui.x0 + ui.w - sw, start + (h - ui.t.s(20.0)) / 2, m.keep_awake, false);
+        ui.y = start + h;
+        ui.clickable(start, Action::KeepAwake(!m.keep_awake));
+        ui.hover_tip(start, t("power.awake_tip"));
+        ui.space(8.0);
+        if let Some((ac, dc)) = m.screen_off {
+            for (on_ac, cur, key) in [(true, ac, "power.screen_ac"), (false, dc, "power.screen_dc")] {
+                let mut cap = t(key);
+                if !SCREEN_CHOICES.contains(&cur) {
+                    cap = format!("{cap} \u{00B7} {}", tf("power.screen_now", &[("min", &minutes(cur).to_string())]));
+                }
+                caption(ui, &cap);
+                let items: Vec<(String, bool, Option<Action>, String)> = SCREEN_CHOICES
+                    .iter()
+                    .map(|s| (if *s == 0 { t("power.never") } else { minutes(*s).to_string() }, *s == cur, Some(Action::ScreenOff(on_ac, *s)), t("power.screen_tip")))
+                    .collect();
+                segmented(ui, &items);
+                ui.space(4.0);
             }
-            caption(ui, &cap);
-            let items: Vec<(String, bool, Option<Action>, String)> = SCREEN_CHOICES
-                .iter()
-                .map(|s| (if *s == 0 { t("power.never") } else { minutes(*s).to_string() }, *s == cur, Some(Action::ScreenOff(on_ac, *s)), t("power.screen_tip")))
-                .collect();
-            segmented(ui, &items);
-            ui.space(2.0);
         }
-    }
+    });
+    link(ui, &t("power.open_settings"), "ms-settings:powersleep");
 }
 
 /// Battery lost during the last standbys on battery.
@@ -1086,12 +1243,13 @@ fn standby_section(ui: &mut Ui, m: &MetricsData) {
         return;
     }
     ui.section(&t("power.standby_title"));
-    let f = ui.font(9.5, FW_NORMAL);
+    let f = ui.font(12.0, FW_NORMAL);
     if m.sleeps.is_empty() {
         wrap(ui, &t("power.standby_none"), f, ui.t.dim);
         ui.y += ui.t.s(4.0);
         return;
     }
+    ui.card(|ui| {
     for e in m.sleeps.iter().rev().take(4) {
         let label = format!("{} \u{2192} {} \u{00B7} {}", &clock(e.from)[..5], &clock(e.to)[..5], format_duration(e.secs().min(u32::MAX as u64) as u32));
         let mut value = format!("\u{2212}{:.0} %", e.lost_pct());
@@ -1100,7 +1258,8 @@ fn standby_section(ui: &mut Ui, m: &MetricsData) {
         }
         row(ui, &label, None, &value);
     }
-    wrap(ui, &t("power.standby_note"), f, ui.t.dim.alpha(0.8));
+    });
+    wrap(ui, &t("power.standby_note"), f, ui.t.dim);
     ui.y += ui.t.s(4.0);
 }
 
@@ -1114,24 +1273,24 @@ fn minutes_up(secs: u32) -> String {
 /// How far the passive model has come: measurements collected, what each screen still needs,
 /// how far off its predictions were before it learned each new point, and what to do next.
 fn learning_section(ui: &mut Ui, l: &crate::metrics::powermodel::Learning, on_ac: bool) {
-    let p = palette(ui.t.light);
+    let p = palette(ui);
     ui.section(&t("power.model_title"));
     // learned: one line, the details on a click
+    let mut open = true;
+    ui.card(|ui| {
     if l.ready {
-        let open = ui.expanded.contains("model");
+        open = ui.expanded.contains("model");
         let acc = match l.rms {
             Some(r) => tf("power.model_accuracy", &[("w", &format!("{r:.1}"))]),
             None => t("power.model_unchecked"),
         };
         let line = tf("power.model_done", &[("n", &l.n.to_string()), ("acc", &acc)]);
-        let f = ui.font(10.5, FW_NORMAL);
+        let f = ui.font(12.0, FW_NORMAL);
         let start = ui.y;
-        let (_, h) = ui.c.draw_text_clipped(&line, 0, ui.y, ui.w - ui.t.s(70.0), f, p.charge);
-        let fl = ui.font(9.5, FW_NORMAL);
-        let link = t(if open { "popup.less" } else { "power.model_details" });
-        let lw = ui.c.measure_text(&link, fl).0;
-        ui.c.draw_text(&link, ui.w - lw, ui.y + ui.t.s(1.0), fl, ui.t.accent);
-        ui.y += h + ui.t.s(5.0);
+        let chev = ui.t.s(12.0);
+        let (_, h) = ui.clipped(&line, ui.x0, ui.y, ui.w - chev - ui.t.s(8.0), f, p.charge);
+        ui.chevron(ui.x0 + ui.w - chev, ui.y + h / 2, open, ui.t.dim);
+        ui.y += h + ui.t.s(6.0);
         ui.clickable(start, Action::Expand("model".into()));
         if !open {
             return;
@@ -1154,20 +1313,6 @@ fn learning_section(ui: &mut Ui, l: &crate::metrics::powermodel::Learning, on_ac
         };
         ui.bar_row(&tf("power.screen_n", &[("n", &(i + 1).to_string())]), f, &value, if f >= 1.0 { p.charge } else { ui.t.accent });
     }
-    // the learning curve: |error| of each new measurement before it was learned
-    if l.errors.len() >= 2 {
-        let abs: Vec<f32> = l.errors.iter().map(|e| e.abs()).collect();
-        let scale = abs.iter().cloned().fold(2.0f32, f32::max);
-        let norm: Vec<f32> = abs.iter().map(|v| v / scale).collect();
-        ui.space(2.0);
-        let (x, y, w, h) = ui.chart_box(34.0);
-        let lw = ui.t.s(1.5) as f32;
-        ui.c.area_chart(x, y, w, h, &norm, ui.t.accent, ui.t.style.chart_fill(), lw);
-        let recent = abs.iter().rev().take(5).sum::<f32>() / abs.len().min(5) as f32;
-        let curve = t("power.curve");
-        let last = format!("{} \u{00B7} {}", tf("power.recent_err", &[("err", &format!("{recent:.1}"))]), tf("popup.scale", &[("rate", &format!("{scale:.0} W"))]));
-        ui.legend(&[(&curve, ui.t.accent), (&last, ui.t.dim.alpha(0.0))]);
-    }
     let accuracy = match l.rms {
         Some(e) => tf("power.accuracy_value", &[("err", &format!("{e:.1}")), ("n", &l.checks.to_string())]),
         None => t("power.not_yet"),
@@ -1175,6 +1320,23 @@ fn learning_section(ui: &mut Ui, l: &crate::metrics::powermodel::Learning, on_ac
     let start = ui.y;
     row(ui, &t("power.accuracy"), None, &accuracy);
     ui.hover_tip(start, t("power.accuracy_tip"));
+    });
+    if !open {
+        return;
+    }
+    // the learning curve: |error| of each new measurement before it was learned
+    if l.errors.len() >= 2 {
+        let abs: Vec<f32> = l.errors.iter().map(|e| e.abs()).collect();
+        let scale = abs.iter().cloned().fold(2.0f32, f32::max);
+        let norm: Vec<f32> = abs.iter().map(|v| v / scale).collect();
+        ui.space(2.0);
+        let (x, y, w, h) = ui.chart_box(46.0);
+        ui.area((x, y, w, h), &norm, ui.t.accent);
+        let recent = abs.iter().rev().take(5).sum::<f32>() / abs.len().min(5) as f32;
+        let curve = t("power.curve");
+        let last = format!("{} \u{00B7} {}", tf("power.recent_err", &[("err", &format!("{recent:.1}"))]), tf("popup.scale", &[("rate", &format!("{scale:.0} W"))]));
+        ui.legend(&[(&curve, ui.t.accent), (&last, ui.t.dim.alpha(0.0))]);
+    }
     // what to do next
     let mins = minutes_up(l.min_secs);
     let mut hint = if l.ready {
@@ -1199,8 +1361,8 @@ fn learning_section(ui: &mut Ui, l: &crate::metrics::powermodel::Learning, on_ac
         }
     }
     ui.space(2.0);
-    let f = ui.font(9.5, FW_NORMAL);
-    wrap(ui, &hint, f, if l.ready { ui.t.dim.alpha(0.85) } else { ui.t.text.alpha(0.9) });
+    let f = ui.font(12.0, FW_NORMAL);
+    wrap(ui, &hint, f, if l.ready { ui.t.dim } else { ui.t.dim });
 }
 
 // ---------------------------------------------------------------- history
@@ -1244,45 +1406,35 @@ fn columns(points: &[HistPoint], now: u64, window: u64, w: i32, pick: impl Fn(&H
 
 /// Section header with the 1 h / 6 h / 24 h range buttons on the right.
 fn range_header(ui: &mut Ui, title: &str, hours: u32, big: bool) {
-    ui.space(10.0);
-    let f = ui.font(9.5, FW_SEMIBOLD);
-    let (tw0, h) = ui.c.draw_text(&title.to_uppercase(), 0, ui.y, f, ui.t.dim);
-    // larger / smaller, next to the title
+    let opts: &[u32] = if big { &[0, 1, 6, 24, 72, 168] } else { &[1, 6, 24] };
+    let strip: Vec<(String, bool, Action)> = opts
+        .iter()
+        .map(|&opt| {
+            let label = match opt {
+                0 => t("power.since_unplug"),
+                h if h >= 48 => tf("power.days", &[("n", &(h / 24).to_string())]),
+                h => tf("power.hours", &[("n", &h.to_string())]),
+            };
+            (label, opt == hours, Action::BatteryRange(opt))
+        })
+        .collect();
+    ui.space(5.0);
+    let h = ui.t.s(26.0);
+    let mut x = ui.segments(ui.x0 + ui.w, ui.y, h, &strip) - ui.t.s(12.0);
     // in the popup: open the charts in their own window (that window has all ranges)
     if !big {
-        let fl = ui.font(9.0, FW_NORMAL);
-        let lx = tw0 + ui.t.s(10.0);
+        let f = ui.font(12.0, FW_NORMAL);
         let link = t("power.chart_bigger");
-        let (lw, _) = ui.c.draw_text(&link, lx, ui.y + ui.t.s(1.0), fl, ui.t.accent);
-        ui.hits.push(Hit { x: lx, y: ui.y, w: lw, h, action: Action::Track });
+        let (lw, lh) = ui.c.measure_text(&link, f);
+        x -= lw;
+        ui.c.draw_text(&link, x, ui.y + (h - lh) / 2, f, ui.t.accent);
+        ui.hits.push(Hit { x, y: ui.y, w: lw, h, action: Action::Track });
+        x -= ui.t.s(8.0);
     }
-    let fb = ui.font(8.5, FW_SEMIBOLD);
-    let (pad_x, gap) = (ui.t.s(6.0), ui.t.s(4.0));
-    let bh = h + ui.t.s(2.0);
-    let by = ui.y - ui.t.s(1.0);
-    let mut x = ui.w;
-    let opts: &[u32] = if big { &[168, 72, 24, 6, 1, 0] } else { &[24, 6, 1] };
-    for &opt in opts {
-        let label = match opt {
-            0 => t("power.since_unplug"),
-            h if h >= 48 => tf("power.days", &[("n", &(h / 24).to_string())]),
-            h => tf("power.hours", &[("n", &h.to_string())]),
-        };
-        let (tw, th) = ui.c.measure_text(&label, fb);
-        let bw = tw + pad_x * 2;
-        x -= bw;
-        let r = ui.t.s(2.5) as f32;
-        let on = opt == hours;
-        if on {
-            ui.c.fill_round_rect(x, by, bw, bh, r, ui.t.text.alpha(0.16));
-        } else {
-            ui.c.stroke_round_rect_r(x, by, bw, bh, r, ui.t.dim.alpha(0.5));
-        }
-        ui.c.draw_text(&label, x + pad_x, by + (bh - th) / 2, fb, if on { ui.t.text } else { ui.t.dim.alpha(0.7) });
-        ui.hits.push(Hit { x, y: by, w: bw, h: bh, action: Action::BatteryRange(opt) });
-        x -= gap;
-    }
-    ui.y += h + ui.t.s(8.0);
+    let f = ui.font(14.0, FW_SEMIBOLD);
+    let th = ui.c.measure_text("Xg", f).1;
+    ui.clipped(title, ui.x0, ui.y + (h - th) / 2, x - ui.x0, f, ui.t.text);
+    ui.y += h + ui.t.s(6.0);
 }
 
 /// Seconds to add to unix time for local wall-clock time.
@@ -1334,8 +1486,8 @@ fn time_grid(ui: &mut Ui, (x, y, w, h): (i32, i32, i32, i32), ticks: &[(u64, Str
 
 /// A small dim label inside a chart (scale values), left-aligned at (x, y).
 fn chart_label(ui: &mut Ui, text: &str, x: i32, y: i32) {
-    let f = ui.font(8.0, FW_NORMAL);
-    ui.c.draw_text(text, x, y, f, ui.t.dim.alpha(0.85));
+    let f = ui.font(11.0, FW_NORMAL);
+    ui.c.draw_text(text, x + ui.t.s(3.0), y, f, ui.t.dim);
 }
 
 /// The cursor over a chart: a line at the mouse, a dot on the value and "21:34 · 72 %".
@@ -1360,7 +1512,7 @@ fn chart_cursor(ui: &mut Ui, (x, y, w, h): (i32, i32, i32, i32), series: &[Optio
         None => format!("{when} \u{00B7} {}", t("power.no_data")),
     };
     // the label above the chart's top edge, beside the line, kept inside the chart's width
-    let f = ui.font(9.0, FW_SEMIBOLD);
+    let f = ui.font(12.0, FW_SEMIBOLD);
     let (tw, th) = ui.c.measure_text(&label, f);
     let pad = ui.t.s(4.0);
     let bw = tw + pad * 2;
@@ -1394,7 +1546,7 @@ fn history_figures(ui: &mut Ui, points: &[HistPoint], from: u64, now: u64, full_
     let dis: Vec<f32> = pts.iter().filter(|p| p.watts < -0.05).map(|p| -p.watts).collect();
     ui.space(4.0);
     if dis.is_empty() {
-        let f = ui.font(9.5, FW_NORMAL);
+        let f = ui.font(12.0, FW_NORMAL);
         wrap(ui, &t("power.no_discharge"), f, ui.t.dim);
         return;
     }
@@ -1415,7 +1567,7 @@ fn history_figures(ui: &mut Ui, points: &[HistPoint], from: u64, now: u64, full_
 
 /// The charge level and battery power charts; `heights` in DIP. `big`: the chart window.
 pub(super) fn history(ui: &mut Ui, points: &[HistPoint], now: u64, big: bool, full_wh: Option<f32>, heights: (f32, f32)) {
-    let p = palette(ui.t.light);
+    let p = palette(ui);
     let now = if now == 0 { points.last().map_or(0, |p| p.at) } else { now };
     // the small view knows 1 / 6 / 24 h; the large one also 3 and 7 days and "since unplugged"
     let hours = match ui.t.battery_hours {
@@ -1424,96 +1576,159 @@ pub(super) fn history(ui: &mut Ui, points: &[HistPoint], now: u64, big: bool, fu
         _ => 24,
     };
     let window = if hours == 0 { unplugged_at(points).map_or(24 * 3600, |s| now.saturating_sub(s).max(600)) } else { hours as u64 * 3600 };
-    range_header(ui, &t("power.history"), hours, big);
+    if !ui.bare {
+        range_header(ui, &t("power.history"), hours, big);
+    }
     let ticks = time_ticks(now, window);
 
-    // charge level, 0..100 %, with lines at 50 % and the clock times
-    let (x, y, w, h) = ui.chart_box(heights.0);
-    ui.c.fill_rect(x + 1, y + h / 2, w - 2, 1, ui.t.dim.alpha(0.15));
-    time_grid(ui, (x, y, w, h), &ticks, now, window);
-    let level = columns(points, now, window, w, |p| p.level);
-    let line_w = ui.t.s(1.5) as f32;
-    let mut prev: Option<(f32, f32)> = None;
-    for (i, v) in level.iter().enumerate() {
-        let cx = x + i as i32;
-        match v {
-            Some(v) => {
-                let vh = v.clamp(0.0, 1.0) * h as f32;
-                ui.c.fill_bar(cx, y + h, 1, vh, p.charge.alpha(0.22));
-                let pt = (cx as f32 + 0.5, (y + h) as f32 - vh);
-                if let Some(q) = prev {
-                    ui.c.draw_line(q.0, q.1, pt.0, pt.1, line_w, p.charge);
-                }
-                prev = Some(pt);
-            }
-            None => prev = None,
-        }
+    let how = ui.prefs.chart("hist");
+    let line_w = (ui.t.scale * 1.3).max(1.0);
+    let look = ui.prefs.look(ui.kind);
+    let fill = match look.fill.as_str() {
+        "none" => 0.0,
+        "flat" => 0.3,
+        _ => 0.24,
+    };
+    let bare = ui.bare;
+    // charge level, 0..100 %, with lines at the quarters and the clock times
+    let single = how == "one" || how == "level";
+    let rect = ui.chart_box(if single { heights.0 + heights.1 } else { heights.0 });
+    let (x, y, w, h) = rect;
+    if !bare {
+        time_grid(ui, rect, &ticks, now, window);
     }
-    let lh = ui.c.measure_text("0", ui.font(8.0, FW_NORMAL)).1;
-    chart_label(ui, "100 %", x + ui.t.s(3.0), y + ui.t.s(1.0));
-    chart_label(ui, "50 %", x + ui.t.s(3.0), y + h / 2 + ui.t.s(1.0));
-    let _ = lh;
-    let charge_col = p.charge;
-    chart_cursor(ui, (x, y, w, h), &level, now, window, &|v| (y + h) as f32 - v.clamp(0.0, 1.0) * h as f32, &|v| pct(v), &|_| charge_col);
-    let lo_hi = level.iter().flatten().fold(None, |acc: Option<(f32, f32)>, v| Some(acc.map_or((*v, *v), |(a, b)| (a.min(*v), b.max(*v)))));
-    let range = lo_hi.map(|(a, b)| format!("{} \u{2013} {}", pct(a), pct(b))).unwrap_or_else(|| t("power.collecting"));
-    let level_label = t("power.level_history");
-    ui.legend(&[(&level_label, p.charge), (&range, ui.t.dim.alpha(0.0))]);
-
-    // battery power, signed around a centre line: charging up, discharging down
-    let (x, y, w, h) = ui.chart_box(heights.1);
+    let level = columns(points, now, window, w, |p| p.level);
     let power = columns(points, now, window, w, |p| p.watts);
     let scale = power.iter().flatten().fold(10.0f32, |m, v| m.max(v.abs()));
-    let mid = y as f32 + h as f32 / 2.0;
-    ui.c.fill_rect(x, mid.round() as i32, w, 1, ui.t.dim.alpha(0.3));
-    time_grid(ui, (x, y, w, h), &ticks, now, window);
-    let mut prev: Option<(f32, f32)> = None;
-    for (i, v) in power.iter().enumerate() {
-        let cx = x + i as i32;
-        match v {
-            Some(v) => {
-                let dy = v / scale * (h as f32 / 2.0 - 1.0);
-                let col = if *v >= 0.0 { p.charge } else { p.discharge };
-                if *v >= 0.0 {
-                    ui.c.fill_bar(cx, mid.round() as i32, 1, dy, col.alpha(0.25));
-                } else {
-                    ui.c.fill_rect(cx, mid.round() as i32 + 1, 1, (-dy).round() as i32, col.alpha(0.25));
-                }
-                let pt = (cx as f32 + 0.5, mid - dy);
-                if let Some(q) = prev {
-                    ui.c.draw_line(q.0, q.1, pt.0, pt.1, line_w, col);
-                }
-                prev = Some(pt);
-            }
-            None => prev = None,
+    // the level as an area, broken where nothing was recorded
+    let mut i = 0;
+    while i < level.len() {
+        let end = (i..level.len()).find(|k| level[*k].is_none()).unwrap_or(level.len());
+        if end > i {
+            let run: Vec<f32> = level[i..end].iter().flatten().cloned().collect();
+            ui.area((x + i as i32, y, (end - i) as i32, h), &run, p.charge);
         }
+        i = end + 1;
     }
-    // the scale on the chart: top = charging at full scale, bottom = discharging
-    let lh = ui.c.measure_text("0", ui.font(8.0, FW_NORMAL)).1;
-    chart_label(ui, &format!("+{scale:.0} W"), x + ui.t.s(3.0), y + ui.t.s(1.0));
-    chart_label(ui, "0", x + ui.t.s(3.0), mid.round() as i32 - lh - ui.t.s(1.0));
-    chart_label(ui, &format!("\u{2212}{scale:.0} W"), x + ui.t.s(3.0), y + h - lh - ui.t.s(1.0));
     let (pc, pd) = (p.charge, p.discharge);
-    let half = h as f32 / 2.0 - 1.0;
-    chart_cursor(ui, (x, y, w, h), &power, now, window, &|v| mid - v / scale * half, &|v| if v >= 0.0 { format!("+{v:.1} W") } else { format!("\u{2212}{:.1} W", -v) }, &|v| if v >= 0.0 { pc } else { pd });
-    // the time axis under both charts
-    let f = ui.font(8.0, FW_NORMAL);
-    let mut last_end = i32::MIN;
-    for (at, label) in &ticks {
-        let (tw, th) = ui.c.measure_text(label, f);
-        let tx = (x + time_x(*at, now, window, w) - tw / 2).clamp(x, x + w - tw);
-        if tx > last_end + ui.t.s(6.0) {
-            ui.c.draw_text(label, tx, ui.y + ui.t.s(1.0), f, ui.t.dim.alpha(0.85));
-            last_end = tx + tw;
+    let signed = |v: f32| if v >= 0.0 { format!("+{v:.1} W") } else { format!("\u{2212}{:.1} W", -v) };
+    if how == "one" {
+        // the power as a line over it, its zero in the middle
+        let mid = y as f32 + h as f32 / 2.0;
+        let half = h as f32 / 2.0 - 1.0;
+        let mut prev: Option<(f32, f32)> = None;
+        for (i, v) in power.iter().enumerate() {
+            let pt = v.map(|v| (x as f32 + i as f32 + 0.5, mid - v / scale * half));
+            if let (Some(a), Some(b)) = (prev, pt) {
+                ui.c.draw_line(a.0, a.1, b.0, b.1, line_w, pd);
+            }
+            prev = pt;
         }
-        let _ = th;
     }
-    ui.y += ui.c.measure_text("0", f).1 + ui.t.s(5.0);
-    let (charge, discharge) = (t("power.charging_series"), t("power.discharging_series"));
-    ui.legend(&[(&charge, p.charge), (&discharge, p.discharge)]);
+    if !bare {
+        chart_label(ui, "100 %", x + ui.t.s(3.0), y + ui.t.s(1.0));
+        chart_label(ui, "50 %", x + ui.t.s(3.0), y + h / 2 + ui.t.s(1.0));
+        let watts_at = |v: f32| -> String {
+            // the power at the same moment, in the graph that shows both
+            let i = ui_index(&level, v);
+            i.and_then(|i| power[i]).map(|w| format!(" \u{00B7} {}", signed(w))).unwrap_or_default()
+        };
+        let both = how == "one";
+        chart_cursor(ui, rect, &level, now, window, &|v| (y + h) as f32 - v.clamp(0.0, 1.0) * h as f32, &|v| if both { format!("{}{}", pct(v), watts_at(v)) } else { pct(v) }, &|_| pc);
+    }
+    if !single {
+        // battery power, signed around a centre line: charging up, discharging down
+        let rect = ui.chart_box(heights.1);
+        let (x, y, w, h) = rect;
+        let mid = y as f32 + h as f32 / 2.0;
+        ui.c.fill_rect(x, mid.round() as i32, w, 1, ui.t.dim.alpha(0.3));
+        if !bare {
+            time_grid(ui, rect, &ticks, now, window);
+        }
+        let half = h as f32 / 2.0 - 1.0;
+        if how == "columns" {
+            let n = 36;
+            for k in 0..n {
+                let (a, b) = (w * k / n, w * (k + 1) / n);
+                let part: Vec<f32> = power[a as usize..b as usize].iter().flatten().cloned().collect();
+                if part.is_empty() {
+                    continue;
+                }
+                let v = part.iter().sum::<f32>() / part.len() as f32;
+                let ph = ((v.abs() / scale * half).round() as i32).max(1);
+                let (py, col) = if v >= 0.0 { (mid.round() as i32 - ph, pc) } else { (mid.round() as i32 + 1, pd) };
+                ui.c.fill_round_rect(x + a, py, (b - a - ui.t.s(2.0).max(1)).max(1), ph, ui.t.scale * 1.5, col);
+            }
+        } else {
+            let mut prev: Option<(f32, f32)> = None;
+            for (i, v) in power.iter().enumerate() {
+                let cx = x + i as i32;
+                match v {
+                    Some(v) => {
+                        let dy = v / scale * half;
+                        let col = if *v >= 0.0 { pc } else { pd };
+                        if *v >= 0.0 {
+                            ui.c.fill_bar(cx, mid.round() as i32, 1, dy, col.alpha(fill));
+                        } else {
+                            ui.c.fill_rect(cx, mid.round() as i32 + 1, 1, (-dy).round() as i32, col.alpha(fill));
+                        }
+                        let pt = (cx as f32 + 0.5, mid - dy);
+                        if let Some(q) = prev {
+                            ui.c.draw_line(q.0, q.1, pt.0, pt.1, line_w, col);
+                        }
+                        prev = Some(pt);
+                    }
+                    None => prev = None,
+                }
+            }
+        }
+        if !bare {
+            // the scale on the chart: top = charging at full scale, bottom = discharging
+            let lh = ui.c.measure_text("0", ui.font(11.0, FW_NORMAL)).1;
+            chart_label(ui, &format!("+{scale:.0} W"), x + ui.t.s(3.0), y + ui.t.s(1.0));
+            chart_label(ui, &format!("\u{2212}{scale:.0} W"), x + ui.t.s(3.0), y + h - lh - ui.t.s(1.0));
+            chart_cursor(ui, rect, &power, now, window, &|v| mid - v / scale * half, &signed, &|v| if v >= 0.0 { pc } else { pd });
+        }
+    }
+    if bare {
+        return;
+    }
+    time_axis(ui, x, w, &ticks, now, window);
+    let (level_label, charge, discharge) = (t("power.level_history"), t("power.charging_series"), t("power.discharging_series"));
+    let lo_hi = level.iter().flatten().fold(None, |acc: Option<(f32, f32)>, v| Some(acc.map_or((*v, *v), |(a, b)| (a.min(*v), b.max(*v)))));
+    let range = lo_hi.map(|(a, b)| format!("{level_label}: {} \u{2013} {}", pct(a), pct(b))).unwrap_or_else(|| t("power.collecting"));
+    match how {
+        "level" => ui.legend(&[(&range, pc)]),
+        "one" => {
+            let power = tf("popup.scale", &[("rate", &format!("\u{00B1}{scale:.0} W"))]);
+            ui.legend(&[(&range, pc), (&format!("{} ({power})", t("popup.power")), pd)])
+        }
+        _ => ui.legend(&[(&charge, pc), (&discharge, pd), (&range, ui.t.dim.alpha(0.0))]),
+    }
     if big {
         history_figures(ui, points, now.saturating_sub(window), now, full_wh);
     }
+}
+
+/// Where in a series the value read from it stands (the same float, so the same column).
+fn ui_index(series: &[Option<f32>], v: f32) -> Option<usize> {
+    series.iter().position(|s| *s == Some(v))
+}
+
+/// The clock times under a chart.
+fn time_axis(ui: &mut Ui, x: i32, w: i32, ticks: &[(u64, String)], now: u64, window: u64) {
+    let f = ui.font(11.0, FW_NORMAL);
+    let mut last_end = i32::MIN;
+    ui.y -= ui.t.s(4.0);
+    for (at, label) in ticks {
+        let (tw, _) = ui.c.measure_text(label, f);
+        let tx = (x + time_x(*at, now, window, w) - tw / 2).clamp(x, x + w - tw);
+        if last_end == i32::MIN || tx > last_end + ui.t.s(8.0) {
+            ui.c.draw_text(label, tx, ui.y, f, ui.t.dim);
+            last_end = tx + tw;
+        }
+    }
+    ui.y += ui.c.measure_text("0", f).1 + ui.t.s(5.0);
 }
 
 /// The most a battery machine can draw, W: a little over its charger's rating where it reports
@@ -1535,10 +1750,7 @@ pub(super) fn draw_history(ui: &mut Ui, points: &[HistPoint], now: u64, big: boo
     };
     let window = if hours == 0 { unplugged_at(points).map_or(24 * 3600, |s| now.saturating_sub(s).max(600)) } else { hours as u64 * 3600 };
     // the title, aligned with the history header on the left
-    ui.space(10.0);
-    let f = ui.font(9.5, FW_SEMIBOLD);
-    let (_, th) = ui.c.draw_text(&t("power.draw_history").to_uppercase(), 0, ui.y, f, ui.t.dim);
-    ui.y += th + ui.t.s(6.0);
+    ui.section(&t("power.draw_history"));
     let ticks = time_ticks(now, window);
     let (x, y, w, h) = ui.chart_box(height);
     // a point drawing more than the machine can (a glitch, or one saved before the ceiling) is
@@ -1557,7 +1769,6 @@ pub(super) fn draw_history(ui: &mut Ui, points: &[HistPoint], now: u64, big: boo
     // the scale follows the highest plausible reading; a glitch above the ceiling stays at the top
     let peak = stack.iter().flatten().fold(0.0f32, |m, v| m.max(*v));
     let scale = ((peak / 5.0).ceil() * 5.0).max(5.0);
-    ui.c.fill_rect(x + 1, y + h / 2, w - 2, 1, ui.t.dim.alpha(0.15));
     time_grid(ui, (x, y, w, h), &ticks, now, window);
     let pc = part_colors(ui.t.light);
     // slot -> colour: cores, graphics, chip rest, screens, conversion, other
@@ -1577,59 +1788,27 @@ pub(super) fn draw_history(ui: &mut Ui, points: &[HistPoint], now: u64, big: boo
             cum += v;
         }
     }
-    let lh = ui.c.measure_text("0", ui.font(8.0, FW_NORMAL)).1;
+    let lh = ui.c.measure_text("0", ui.font(11.0, FW_NORMAL)).1;
     chart_label(ui, &format!("{scale:.0} W"), x + ui.t.s(3.0), y + ui.t.s(1.0));
     chart_label(ui, &format!("{:.0} W", scale / 2.0), x + ui.t.s(3.0), y + h / 2 + ui.t.s(1.0));
     let _ = lh;
     let text = ui.t.text;
     chart_cursor(ui, (x, y, w, h), &stack, now, window, &|v| bottom - v * px, &|v| format!("{v:.1} W"), &|_| text);
-    // the time axis
-    let f = ui.font(8.0, FW_NORMAL);
-    let mut last_end = i32::MIN;
-    for (at, label) in &ticks {
-        let (tw, _) = ui.c.measure_text(label, f);
-        let tx = (x + time_x(*at, now, window, w) - tw / 2).clamp(x, x + w - tw);
-        if tx > last_end + ui.t.s(6.0) {
-            ui.c.draw_text(label, tx, ui.y + ui.t.s(1.0), f, ui.t.dim.alpha(0.85));
-            last_end = tx + tw;
-        }
-    }
-    ui.y += ui.c.measure_text("0", f).1 + ui.t.s(5.0);
+    time_axis(ui, x, w, &ticks, now, window);
     // the legend with each part's average over the range, wrapped to the width
     let names = [t("power.draw_cpu"), t("power.draw_graphics"), t("power.part_uncore"), t("power.part_screens"), t("power.draw_conversion"), t("power.draw_other")];
     let avg = |s: &[Option<f32>]| {
         let v: Vec<f32> = s.iter().flatten().copied().collect();
         (!v.is_empty()).then(|| v.iter().sum::<f32>() / v.len() as f32)
     };
-    let fl = ui.font(9.5, FW_NORMAL);
-    let r = ui.t.s(3.0) as f32;
-    let (mut lx, mut row_h) = (0, 0);
-    let mut shown = 0;
-    for (k, s) in series.iter().enumerate() {
-        let Some(a) = avg(s) else { continue };
-        shown += 1;
-        let label = format!("{} {}", names[k], if a < 9.95 { format!("{a:.1} W") } else { format!("{a:.0} W") });
-        let (tw, th) = ui.c.measure_text(&label, fl);
-        let item = ui.t.s(9.0) + tw;
-        if lx > 0 && lx + item > ui.w {
-            lx = 0;
-            ui.y += row_h + ui.t.s(3.0);
-        }
-        row_h = th;
-        ui.c.fill_circle(lx as f32 + r, ui.y as f32 + th as f32 / 2.0, r, cols[k]);
-        ui.c.draw_text(&label, lx + ui.t.s(9.0), ui.y, fl, ui.t.dim);
-        lx += item + ui.t.s(12.0);
-    }
-    if shown == 0 {
-        let c = t("power.collecting");
-        let (_, th) = ui.c.draw_text(&c, 0, ui.y, fl, ui.t.dim);
-        row_h = th;
-    }
-    ui.y += row_h + ui.t.s(4.0);
+    let items: Vec<(String, Color)> = series.iter().enumerate().filter_map(|(k, s)| avg(s).map(|a| (format!("{} {}", names[k], if a < 9.95 { format!("{a:.1} W") } else { format!("{a:.0} W") }), cols[k]))).collect();
+    let collecting = (t("power.collecting"), ui.t.dim.alpha(0.0));
+    let items: Vec<(&str, Color)> = if items.is_empty() { vec![(&collecting.0, collecting.1)] } else { items.iter().map(|i| (i.0.as_str(), i.1)).collect() };
+    ui.legend(&items);
     // what the numbers are
     let known_total = total.iter().any(|v| v.is_some());
-    let fs = ui.font(9.0, FW_NORMAL);
-    wrap(ui, &t(if known_total { "power.draw_note" } else { "power.draw_note_chip" }), fs, ui.t.dim.alpha(0.85));
+    let fs = ui.font(12.0, FW_NORMAL);
+    wrap(ui, &t(if known_total { "power.draw_note" } else { "power.draw_note_chip" }), fs, ui.t.dim);
 }
 
 #[cfg(test)]
@@ -1778,7 +1957,10 @@ mod tests {
                         sleeps: vec![crate::metrics::sleepdrain::SleepEvent { from: 1_700_000_000, to: 1_700_033_000, pct_from: 0.81, pct_to: 0.77, mwh_from: Some(58_300), mwh_to: Some(55_400) }],
                         ..Default::default()
                     };
-                    let mut ui = Ui { c: &mut c, t: &theme, w, y: 0, hover: None, pie: None, tips: Vec::new(), hits: Vec::new(), icons: &mut icons, indent: 0, locks: &mut locks, frozen: &mut frozen, expanded: &expanded, proc_filter: (true, true), mem_bar: false, gpu_by_vram: false, charts: Vec::new(), last_chart: (0, 0, 0, 0), ages: (0.0, 1.0), mouse: None, copied: None, anim: None, anim_bg: Vec::new(), phase: 0.4, max_rows: None, ping_edit: None, flipped: Box::leak(Box::new(std::collections::HashSet::new())), fold_open: false, fold: Vec::new(), order: &[], drag: None, frows: Vec::new() };
+                    let mut ui = Ui::new(&mut c, &theme, w, &mut icons, &mut locks, &mut frozen, &expanded, Box::leak(Box::default()), &[], Box::leak(Box::default()));
+                    ui.kind = crate::widgets::Kind::Battery;
+                    ui.phase = 0.4;
+                    ui.mouse = None;
                     draw(&mut ui, &m);
                     // a second redraw of the same popup: what each second costs once it is open
                     let y_was = ui.y;
@@ -1833,13 +2015,15 @@ mod tests {
             let mut icons = crate::procicon::IconCache::default();
             let (mut locks, mut frozen) = (Vec::new(), None);
             let expanded = std::collections::HashSet::new();
-            let flipped = std::collections::HashSet::new();
             let mut times = Vec::new();
             for i in 0..5 {
                 let t0 = std::time::Instant::now();
                 c.resize(w, h);
                 c.clear();
-                let mut ui = Ui { c: &mut c, t: &theme, w, y: 0, hover: None, pie: None, tips: Vec::new(), hits: Vec::new(), icons: &mut icons, indent: 0, locks: &mut locks, frozen: &mut frozen, expanded: &expanded, proc_filter: (true, true), mem_bar: false, gpu_by_vram: false, charts: Vec::new(), last_chart: (0, 0, 0, 0), ages: (0.0, 1.0), mouse: Some((300 + i * 40, 200)), copied: None, anim: None, anim_bg: Vec::new(), phase: 0.0, max_rows: None, ping_edit: None, flipped: &flipped, fold_open: false, fold: Vec::new(), order: &[], drag: None, frows: Vec::new() };
+                let mut ui = Ui::new(&mut c, &theme, w, &mut icons, &mut locks, &mut frozen, &expanded, Box::leak(Box::default()), &[], Box::leak(Box::default()));
+                    ui.kind = crate::widgets::Kind::Battery;
+                    ui.phase = 0.0;
+                    ui.mouse = Some((300 + i * 40, 200));
                 chart_page(&mut ui, &m, 520.0);
                 times.push(t0.elapsed().as_secs_f64() * 1000.0);
             }
@@ -1879,8 +2063,10 @@ mod tests {
         let mut icons = crate::procicon::IconCache::default();
         let (mut locks, mut frozen) = (Vec::new(), None);
         let expanded = std::collections::HashSet::new();
-        let flipped = std::collections::HashSet::new();
-        let mut ui = Ui { c: &mut c, t: &theme, w, y: 0, hover: None, pie: None, tips: Vec::new(), hits: Vec::new(), icons: &mut icons, indent: 0, locks: &mut locks, frozen: &mut frozen, expanded: &expanded, proc_filter: (true, true), mem_bar: false, gpu_by_vram: false, charts: Vec::new(), last_chart: (0, 0, 0, 0), ages: (0.0, 1.0), mouse: None, copied: None, anim: None, anim_bg: Vec::new(), phase: 0.0, max_rows: None, ping_edit: None, flipped: &flipped, fold_open: false, fold: Vec::new(), order: &[], drag: None, frows: Vec::new() };
+        let mut ui = Ui::new(&mut c, &theme, w, &mut icons, &mut locks, &mut frozen, &expanded, Box::leak(Box::default()), &[], Box::leak(Box::default()));
+                    ui.kind = crate::widgets::Kind::Battery;
+                    ui.phase = 0.0;
+                    ui.mouse = None;
         draw(&mut ui, &m);
         let out = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join("previews");
         std::fs::create_dir_all(&out).unwrap();

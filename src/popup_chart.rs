@@ -38,6 +38,8 @@ pub struct ChartWindow {
     locks: Vec<Lock>,
     frozen: Option<Vec<crate::metrics::processes::ProcInfo>>,
     expanded: HashSet<String>,
+    /// graphs and colours as configured
+    pub prefs: super::Prefs,
     flipped: HashSet<String>,
 }
 
@@ -60,6 +62,7 @@ impl ChartWindow {
             locks: Vec::new(),
             frozen: None,
             expanded: HashSet::new(),
+            prefs: Default::default(),
             flipped: HashSet::new(),
         }
     }
@@ -170,40 +173,10 @@ impl ChartWindow {
     fn draw(&mut self, t: &Theme, w: i32, h: i32, m: &MetricsData, chart_h: f32) -> i32 {
         self.content.resize(w, h);
         self.content.clear();
-        let mut ui = Ui {
-            c: &mut self.content,
-            t,
-            w,
-            y: 0,
-            hover: None,
-            pie: None,
-            tips: Vec::new(),
-            hits: Vec::new(),
-            icons: &mut self.icons,
-            indent: 0,
-            locks: &mut self.locks,
-            frozen: &mut self.frozen,
-            expanded: &self.expanded,
-            proc_filter: (true, true),
-            mem_bar: false,
-            gpu_by_vram: false,
-            charts: Vec::new(),
-            last_chart: (0, 0, 0, 0),
-            ages: (m.sample_age(1, 0), if m.sample_ms > 0.0 { m.sample_ms / 1000.0 } else { 1.0 }),
-            mouse: self.mouse,
-            copied: None,
-            anim: None,
-            anim_bg: Vec::new(),
-            phase: 0.0,
-            max_rows: None,
-            ping_edit: None,
-            flipped: &self.flipped,
-            fold_open: false,
-            fold: Vec::new(),
-            order: &[],
-            drag: None,
-            frows: Vec::new(),
-        };
+        let mut ui = Ui::new(&mut self.content, t, w, &mut self.icons, &mut self.locks, &mut self.frozen, &self.expanded, &self.flipped, &[], &self.prefs);
+        ui.kind = crate::widgets::Kind::Battery;
+        ui.time_from(m);
+        ui.mouse = self.mouse;
         battery_view::chart_page(&mut ui, m, chart_h);
         self.hits = std::mem::take(&mut ui.hits);
         ui.y

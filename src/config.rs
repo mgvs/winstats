@@ -74,6 +74,14 @@ pub struct Config {
     /// Order of this machine's popup rows the user dragged ("cpu.load", "cpu.uptime", ...); rows
     /// not listed follow the listed row they come after by default
     pub popup_order: Vec<String>,
+    /// Popup rows and blocks switched off altogether ("cpu.idle", "net.ping"): not shown, not
+    /// even under "More". For every machine.
+    pub popup_hidden: Vec<String>,
+    /// How the popup graphs are drawn: graph ("load", "cores", "gpu", ...) -> kind ("columns",
+    /// "ring", ...), or "off". Graphs not listed look as they do by default.
+    pub charts: BTreeMap<String, String>,
+    /// Colours, fill, grid and process rows of the popups, by module
+    pub popup_look: BTreeMap<String, PopupLook>,
     /// Vertical taskbar: chart widgets (by name, e.g. "cpu_line", "node1/net_chart") drawn across
     /// the full width of the taskbar, which shows a longer history.
     pub stretched: Vec<String>,
@@ -175,6 +183,9 @@ impl Default for Config {
             npu_shown: false,
             popup_rows: Vec::new(),
             popup_order: Vec::new(),
+            popup_hidden: Vec::new(),
+            charts: BTreeMap::new(),
+            popup_look: BTreeMap::new(),
             stretched: Vec::new(),
             language: "auto".into(),
             net_disabled: Vec::new(),
@@ -200,6 +211,26 @@ impl Default for Config {
             battery_history_hours: 6,
             animation_mode: "auto".into(),
         }
+    }
+}
+
+/// How one module's popup is drawn (the settings window).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PopupLook {
+    /// colour pair of the graphs: 0 = the module's own colours, else `popup::PAIRS`
+    pub palette: u8,
+    /// area under the lines: "gradient" | "flat" | "none"
+    pub fill: String,
+    /// quiet grid lines behind the graphs
+    pub grid: bool,
+    /// rows of the process list; 0 = no list, unset = `Config::top_processes`
+    pub processes: Option<u32>,
+}
+
+impl Default for PopupLook {
+    fn default() -> Self {
+        Self { palette: 0, fill: "gradient".into(), grid: true, processes: None }
     }
 }
 
@@ -279,6 +310,21 @@ impl Config {
                 c
             }
         }
+    }
+
+    /// How the popups are drawn.
+    pub fn popup_prefs(&self) -> crate::popup::Prefs {
+        let mut charts = self.charts.clone();
+        if self.mem_breakdown_bar {
+            // before the graphs could be chosen the breakdown had a switch of its own
+            charts.entry("mem".into()).or_insert_with(|| "bar".into());
+        }
+        crate::popup::Prefs { hidden: self.popup_hidden.iter().cloned().collect(), charts, look: self.popup_look.clone(), top: self.top_processes as usize }
+    }
+
+    /// Process rows to sample: as many as the longest list shows.
+    pub fn process_rows(&self) -> usize {
+        self.popup_look.values().filter_map(|l| l.processes).chain([self.top_processes]).max().unwrap_or(8).clamp(1, 50) as usize
     }
 
     /// Write the config back (comments in the file are not preserved).
