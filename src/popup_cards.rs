@@ -246,7 +246,7 @@ mod style_tests {
         }
         d.gpu = Some(0.62);
         d.gpu_engines = vec![(Engine::Graphics, 0.62), (Engine::Compute, 0.08), (Engine::Copy, 0.03), (Engine::Decode, 0.21), (Engine::Encode, 0.34), (Engine::Other, 0.0)];
-        d.gpu_perf = crate::metrics::gpuperf::Perf { temp: Some(61.0), core_mhz: Some(2475), mem_mhz: Some(10501), power_w: Some(142.0), power_limit_w: Some(200.0), fan_pct: Some(38), ..Default::default() };
+        d.gpu_perf = crate::metrics::gpuperf::Perf { temp: Some(61.0), core_mhz: Some(2475), mem_mhz: Some(10501), power_w: Some(142.0), power_limit_w: Some(200.0), fan_pct: Some(38), fans: crate::metrics::gpuperf::Fans::new([1480, 1510]), mem_temp: Some(72.0), ..Default::default() };
         let mut sheet: Vec<Canvas> = Vec::new();
         for light in [false, true] {
             let (text, dim) = if light { (Color::rgb(0x1B, 0x1B, 0x1B), Color::rgba(0x1B, 0x1B, 0x1B, 165)) } else { (Color::rgb(255, 255, 255), Color::rgba(255, 255, 255, 197)) };

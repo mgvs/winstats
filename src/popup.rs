@@ -2566,7 +2566,10 @@ fn draw_gpu(ui: &mut Ui, m: &MetricsData) {
         let tip = tf("popup.hotspot_tip", &[("gap", &fmt_delta(5.0, 15.0, ui.t.temp_f)), ("big", &fmt_delta(20.0, 30.0, ui.t.temp_f))]);
         ui.frow_x("gpu.hotspot", true, &t("popup.hotspot"), &fmt_temp(h, ui.t.temp_f), text, Extra::Tip(tip));
     }
-    let fan = match (p.fan_pct, p.fan_rpm) {
+    if let Some(c) = p.mem_temp {
+        ui.frow("gpu.mem_temp", true, &t("popup.mem_temp"), &fmt_temp(c, ui.t.temp_f), text);
+    }
+    let fan = match (p.fan_pct, p.fans.text()) {
         (Some(f), Some(r)) => Some(format!("{f}% · {r} {}", unit("rpm"))),
         (Some(f), None) => Some(format!("{f}%")),
         (None, Some(r)) => Some(format!("{r} {}", unit("rpm"))),

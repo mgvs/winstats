@@ -547,13 +547,14 @@ impl Agent {
             let p = &mut d.gpu_perf;
             p.temp = g.temp;
             p.hotspot = g.hotspot;
+            p.mem_temp = g.mem_temp;
             p.core_mhz = g.core_mhz;
             p.core_max_mhz = g.core_max_mhz;
             p.mem_mhz = g.mem_mhz;
             p.mem_max_mhz = g.mem_max_mhz;
             p.power_w = g.power_w;
             p.power_limit_w = g.power_limit_w;
-            p.fan_rpm = g.fan_rpm;
+            p.fans = if g.fans_rpm.is_empty() { metrics::gpuperf::Fans::new(g.fan_rpm) } else { metrics::gpuperf::Fans::new(g.fans_rpm.iter().copied()) };
             p.fan_pct = g.fan_pct;
             p.power = match (g.power_w, g.power_limit_w) {
                 (Some(w), Some(l)) if l > 0.0 => Some(w / l),

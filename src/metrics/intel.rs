@@ -1,5 +1,5 @@
 //! Intel extras from the Graphics Control Library (ControlLib.dll, installed with the Arc and
-//! Xe drivers): power from the energy counters, fan, temperature where D3DKMT has none. Layouts
+//! Xe drivers): power from the energy counters, fans, memory temperature, temperature where D3DKMT has none. Layouts
 //! follow igcl_api.h (ctl_power_telemetry_t version 1). Older drivers (UHD 6xx and earlier) do
 //! not ship the library; then nothing is added.
 
@@ -203,6 +203,7 @@ impl Intel {
         if p.temp.is_none() {
             p.temp = unit(&t.gpu_temp, UNITS_CELSIUS).filter(|c| *c > 0.0 && *c < 150.0).map(|c| c as f32);
         }
+        p.mem_temp = unit(&t.vram_temp, UNITS_CELSIUS).filter(|c| *c > 0.0 && *c < 150.0).map(|c| c as f32).or(p.mem_temp);
         // board energy where the card reports it, else the GPU chip's; watts from the change
         let card = unit(&t.card_energy, UNITS_JOULES);
         let energy = card.or_else(|| unit(&t.gpu_energy, UNITS_JOULES));
@@ -221,13 +222,12 @@ impl Intel {
             }
             dev.2 = Some((s, e));
         }
-        if let Some(f) = t.fan.iter().find(|f| f.supported) {
-            match f.units {
-                UNITS_RPM => p.fan_rpm = f.get().filter(|r| *r > 0.0 && *r < 20_000.0).map(|r| r as u32).or(p.fan_rpm),
-                UNITS_PERCENT => p.fan_pct = f.get().filter(|r| (0.0..=100.0).contains(r)).map(|r| r as u32).or(p.fan_pct),
-                _ => {}
-            }
+        // one entry per fan, in rpm or in percent; an entry marked supported is a real sensor, so
+        // its 0 is a stopped fan
+        if let Some(pct) = t.fan.iter().find_map(|f| unit(f, UNITS_PERCENT)).filter(|r| (0.0..=100.0).contains(r)) {
+            p.fan_pct = Some(pct as u32);
         }
+        p.set_fans(t.fan.iter().filter_map(|f| unit(f, UNITS_RPM)).filter(|r| *r >= 0.0).map(|r| r as u32), true);
     }
 }
 

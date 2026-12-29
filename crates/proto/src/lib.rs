@@ -241,6 +241,9 @@ pub struct GpuSample {
     /// hottest point of the die, °C
     #[serde(default)]
     pub hotspot: Option<f32>,
+    /// video memory, °C
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mem_temp: Option<f32>,
     /// current engine / memory clock and the highest one it runs at, MHz
     #[serde(default)]
     pub core_mhz: Option<u32>,
@@ -257,6 +260,9 @@ pub struct GpuSample {
     pub power_limit_w: Option<f32>,
     #[serde(default)]
     pub fan_rpm: Option<u32>,
+    /// every fan of a card with several, the first one repeated in `fan_rpm`
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fans_rpm: Vec<u32>,
     /// fan duty, percent
     #[serde(default)]
     pub fan_pct: Option<u32>,

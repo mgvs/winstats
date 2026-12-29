@@ -126,7 +126,7 @@ Controls:
   - Memory: history chart, used/free/commit, DDR type, speed and channel count from SMBIOS, a pie chart of where the memory goes
     (process private sets, kernel pools, driver-locked/shared, available) with a legend that lights up under the
     mouse, file cache, top processes by memory;
-  - GPU: history chart, load of each kind of engine (3D, compute, copy, video decode and encode), VRAM used/budget, vendor/device id and driver version, every adapter when there are several;
+  - GPU: history chart, load of each kind of engine (3D, compute, copy, video decode and encode), VRAM used/budget, temperatures of the hot spot and the memory and the speed of every fan where the driver tells, vendor/device id and driver version, every adapter when there are several;
   - Network: interface and IPv4, receive/transmit chart, totals since start, every physical adapter (Ethernet,
     Wi-Fi with the network it is joined to, mobile, Bluetooth) with its own rate and address; clicking an adapter
     takes it out of (or puts it back into) the widget and the chart, switched-off ones are drawn faded; at least one

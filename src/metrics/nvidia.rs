@@ -1,6 +1,6 @@
 //! NVIDIA extras from the libraries the driver installs: NVML (nvml.dll) for board power and its
-//! limit, PCIe link and fan duty, and temperature and clocks where D3DKMT has none (Windows 7),
-//! NVAPI (nvapi64.dll) for the hot spot. Both are loaded at run
+//! limit, PCIe link, fan duty and speed, and temperature and clocks where D3DKMT has none (Windows 7),
+//! NVAPI (nvapi64.dll) for the hot spot and, where NVML is too old to tell, the fan speed. Both are loaded at run
 //! time on the first GPU popup; a missing library, a missing entry point or a failing call only
 //! leaves the values empty. NVML can wake a sleeping Optimus GPU, so it is asked only while the
 //! GPU popup is open.
@@ -32,6 +32,16 @@ type FnU32 = unsafe extern "C" fn(Device, *mut u32) -> i32;
 /// nvmlDeviceGetTemperature(device, sensor, value) / nvmlDeviceGetClockInfo(device, type, value)
 type FnKindU32 = unsafe extern "C" fn(Device, u32, *mut u32) -> i32;
 
+/// nvmlFanSpeedInfo_t, version 1
+#[repr(C)]
+struct FanSpeedInfo {
+    version: u32,
+    fan: u32,
+    speed: u32,
+}
+
+type FnFanRpm = unsafe extern "C" fn(Device, *mut FanSpeedInfo) -> i32;
+
 /// nvmlTemperatureSensors_t / nvmlClockType_t
 const NVML_TEMPERATURE_GPU: u32 = 0;
 const NVML_CLOCK_GRAPHICS: u32 = 0;
@@ -45,6 +55,8 @@ struct Nvml {
     max_gen: Option<FnU32>,
     max_width: Option<FnU32>,
     fan: Option<FnU32>,
+    fan_count: Option<FnU32>,
+    fan_rpm: Option<FnFanRpm>,
     temp: Option<FnKindU32>,
     clock: Option<FnKindU32>,
     max_clock: Option<FnKindU32>,
@@ -61,15 +73,40 @@ struct ThermalSensors {
     temperatures: [i32; 32],
 }
 
+/// NvFanCoolersStatus (undocumented NvAPI_GPU_ClientFanCoolersGetStatus), laid out as
+/// LibreHardwareMonitor has it
+#[repr(C)]
+struct FanCoolers {
+    version: u32,
+    count: u32,
+    reserved: [u64; 4],
+    items: [FanCooler; 32],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct FanCooler {
+    id: u32,
+    rpm: u32,
+    min_level: u32,
+    max_level: u32,
+    level: u32,
+    reserved: [u32; 8],
+}
+
 type NvQuery = unsafe extern "C" fn(u32) -> *mut core::ffi::c_void;
 type NvInit = unsafe extern "C" fn() -> i32;
 type NvEnum = unsafe extern "C" fn(*mut [usize; 64], *mut u32) -> i32;
 type NvBusId = unsafe extern "C" fn(usize, *mut u32) -> i32;
 type NvSensors = unsafe extern "C" fn(usize, *mut ThermalSensors) -> i32;
+type NvCoolers = unsafe extern "C" fn(usize, *mut FanCoolers) -> i32;
+type NvTach = unsafe extern "C" fn(usize, *mut u32) -> i32;
 
 struct NvApi {
-    sensors: NvSensors,
-    /// (PCI bus, physical GPU handle, sensor mask that answers)
+    sensors: Option<NvSensors>,
+    coolers: Option<NvCoolers>,
+    tach: Option<NvTach>,
+    /// (PCI bus, physical GPU handle, sensor mask that answers; 0: none)
     gpus: Vec<(u32, usize, u32)>,
 }
 
@@ -124,6 +161,8 @@ impl Nvml {
                 max_gen: sym(lib, b"nvmlDeviceGetMaxPcieLinkGeneration\0"),
                 max_width: sym(lib, b"nvmlDeviceGetMaxPcieLinkWidth\0"),
                 fan: sym(lib, b"nvmlDeviceGetFanSpeed\0"),
+                fan_count: sym(lib, b"nvmlDeviceGetNumFans\0"),
+                fan_rpm: sym(lib, b"nvmlDeviceGetFanSpeedRPM\0"),
                 temp: sym(lib, b"nvmlDeviceGetTemperature\0"),
                 clock: sym(lib, b"nvmlDeviceGetClockInfo\0"),
                 max_clock: sym(lib, b"nvmlDeviceGetMaxClockInfo\0"),
@@ -148,6 +187,15 @@ impl Nvml {
         p.pcie_max_gen = get(self.max_gen).filter(|g| (1..=7).contains(g)).or(p.pcie_max_gen);
         p.pcie_max_width = get(self.max_width).filter(|w| (1..=32).contains(w)).or(p.pcie_max_width);
         p.fan_pct = get(self.fan).filter(|f| *f <= 100).or(p.fan_pct);
+        // measured speeds, drivers from 2025 on; laptops answer "not supported"
+        if let Some(f) = self.fan_rpm {
+            let n = get(self.fan_count).unwrap_or(1).min(super::gpuperf::Fans::MAX as u32);
+            let rpm = (0..n).filter_map(|fan| {
+                let mut i = FanSpeedInfo { version: std::mem::size_of::<FanSpeedInfo>() as u32 | (1 << 24), fan, speed: 0 };
+                (unsafe { f(dev, &mut i) } == 0).then_some(i.speed)
+            });
+            p.set_fans(rpm, false);
+        }
         // only where D3DKMT left them empty: it agrees with Task Manager
         let kind = |f: Option<FnKindU32>, k: u32| -> Option<u32> {
             let f = f?;
@@ -187,7 +235,9 @@ impl NvApi {
             }
             let enumerate: NvEnum = std::mem::transmute(get(0xE5AC921F)?);
             let bus_id: NvBusId = std::mem::transmute(get(0x1BE0B8E5)?);
-            let sensors: NvSensors = std::mem::transmute(get(0x65FE3AAD)?);
+            let sensors = get(0x65FE3AAD).map(|p| std::mem::transmute::<_, NvSensors>(p));
+            let coolers = get(0x35AED5E8).map(|p| std::mem::transmute::<_, NvCoolers>(p));
+            let tach = get(0x5F608315).map(|p| std::mem::transmute::<_, NvTach>(p));
             let mut handles = [0usize; 64];
             let mut n = 0u32;
             if enumerate(&mut handles, &mut n) != 0 {
@@ -201,21 +251,19 @@ impl NvApi {
                 }
                 // the highest sensor bit the GPU answers for, as LibreHardwareMonitor probes it
                 let mut bits = 0u32;
-                while bits < 32 {
+                while let (Some(sensors), true) = (sensors, bits < 32) {
                     let mut s = new_sensors(1u32 << bits);
                     if sensors(h, &mut s) != 0 {
                         break;
                     }
                     bits += 1;
                 }
-                if bits > 1 {
-                    gpus.push((bus, h, ((1u64 << bits) - 1) as u32));
-                }
+                gpus.push((bus, h, if bits > 1 { ((1u64 << bits) - 1) as u32 } else { 0 }));
             }
             if gpus.is_empty() {
                 return None;
             }
-            Some(Self { sensors, gpus })
+            Some(Self { sensors, coolers, tach, gpus })
         }
     }
 
@@ -225,13 +273,29 @@ impl NvApi {
         if name.contains("RTX 50") {
             return None;
         }
-        let &(_, h, mask) = self.gpus.iter().find(|g| g.0 == bus)?;
+        let sensors = self.sensors?;
+        let &(_, h, mask) = self.gpus.iter().find(|g| g.0 == bus && g.2 != 0)?;
         let mut s = new_sensors(mask);
-        if unsafe { (self.sensors)(h, &mut s) } != 0 {
+        if unsafe { sensors(h, &mut s) } != 0 {
             return None;
         }
         let c = s.temperatures[1] as f32 / 256.0;
         (c > 0.0 && c < 150.0).then_some(c)
+    }
+
+    /// Speed of every fan, rpm: the cooler list (Turing and newer), else the single tachometer
+    /// call of the older cards.
+    fn fans(&self, bus: u32) -> Vec<u32> {
+        let Some(&(_, h, _)) = self.gpus.iter().find(|g| g.0 == bus) else { return Vec::new() };
+        if let Some(f) = self.coolers {
+            let mut s: FanCoolers = unsafe { std::mem::zeroed() };
+            s.version = std::mem::size_of::<FanCoolers>() as u32 | (1 << 16);
+            if unsafe { f(h, &mut s) } == 0 && s.count > 0 {
+                return s.items.iter().take(s.count as usize).map(|i| i.rpm).collect();
+            }
+        }
+        let mut rpm = 0u32;
+        self.tach.filter(|f| unsafe { f(h, &mut rpm) } == 0).map(|_| rpm).into_iter().collect()
     }
 }
 
@@ -261,7 +325,24 @@ impl Nvidia {
             let bus = bus.or_else(|| (a.gpus.len() == 1).then(|| a.gpus[0].0));
             if let Some(b) = bus {
                 p.hotspot = a.hotspot(b, name).or(p.hotspot);
+                if p.fans.as_slice().is_empty() {
+                    p.set_fans(a.fans(b), false);
+                }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The sizes are part of the version words the driver checks.
+    #[test]
+    fn struct_sizes() {
+        assert_eq!(std::mem::size_of::<FanSpeedInfo>(), 12);
+        assert_eq!(std::mem::size_of::<FanCooler>(), 52);
+        assert_eq!(std::mem::size_of::<FanCoolers>(), 1704);
+        assert_eq!(std::mem::size_of::<ThermalSensors>(), 168);
     }
 }

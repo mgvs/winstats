@@ -166,6 +166,7 @@ type FnPmLog = unsafe extern "C" fn(Context, i32, *mut PmLog) -> i32;
 /// ADLSensorType indices
 const PM_GFXCLK: usize = 1;
 const PM_TEMP_EDGE: usize = 8;
+const PM_TEMP_MEM: usize = 9;
 const PM_FAN_RPM: usize = 14;
 const PM_FAN_PCT: usize = 15;
 const PM_ACTIVITY_GFX: usize = 19;
@@ -435,7 +436,7 @@ impl Amd {
                     if f(ctx, idx, &mut s) == 0 {
                         match s.speed_mode {
                             FAN_PERCENT if (0..=100).contains(&s.speed) => p.fan_pct = Some(s.speed as u32),
-                            FAN_RPM if s.speed > 0 && s.speed < 20_000 => p.fan_rpm = Some(s.speed as u32),
+                            FAN_RPM if s.speed >= 0 => p.set_fans([s.speed as u32], false),
                             _ => {}
                         }
                     }
@@ -448,15 +449,15 @@ impl Amd {
                     let deg = |s: usize| d.get(s).filter(|v| (1..150).contains(v)).map(|v| v as f32);
                     p.temp = p.temp.or_else(|| deg(PM_TEMP_EDGE));
                     p.hotspot = deg(PM_TEMP_HOTSPOT).filter(|h| Some(*h) != p.temp).or(p.hotspot);
+                    p.mem_temp = deg(PM_TEMP_MEM).or(p.mem_temp);
                     if p.core_mhz.is_none() {
                         p.core_mhz = d.get(PM_GFXCLK).filter(|v| (1..5000).contains(v)).map(|v| v as u32);
-                    }
-                    if let Some(v) = d.get(PM_FAN_RPM).filter(|v| (1..20_000).contains(v)) {
-                        p.fan_rpm = Some(v as u32);
                     }
                     if let Some(v) = d.get(PM_FAN_PCT).filter(|v| (0..=100).contains(v)) {
                         p.fan_pct = Some(v as u32);
                     }
+                    // the log says which sensors exist: its 0 is a stopped fan
+                    p.set_fans(d.get(PM_FAN_RPM).filter(|v| *v >= 0).map(|v| v as u32), true);
                     if p.power_w.is_none() {
                         let w = |s: usize| d.get(s).filter(|v| (1..1500).contains(v)).map(|v| v as f32);
                         p.power_w = w(PM_BOARD_POWER).or_else(|| w(PM_ASIC_POWER));
@@ -501,7 +502,7 @@ impl Amd {
                     if f(ctx, idx, 0, &mut s) == 0 {
                         match kind {
                             FAN_PERCENT if (0..=100).contains(&s.fan_speed) => p.fan_pct = Some(s.fan_speed as u32),
-                            FAN_RPM if s.fan_speed > 0 && s.fan_speed < 20_000 => p.fan_rpm = Some(s.fan_speed as u32),
+                            FAN_RPM if s.fan_speed >= 0 => p.set_fans([s.fan_speed as u32], false),
                             _ => {}
                         }
                     }

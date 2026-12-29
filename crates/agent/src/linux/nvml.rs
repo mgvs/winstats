@@ -62,6 +62,15 @@ type FnName = unsafe extern "C" fn(Device, *mut c_char, u32) -> i32;
 type FnUtil = unsafe extern "C" fn(Device, *mut Utilization) -> i32;
 type FnMem = unsafe extern "C" fn(Device, *mut Memory) -> i32;
 type FnPci = unsafe extern "C" fn(Device, *mut PciInfo) -> i32;
+/// nvmlFanSpeedInfo_t, version 1
+#[repr(C)]
+struct FanSpeedInfo {
+    version: u32,
+    fan: u32,
+    speed: u32,
+}
+
+type FnFanRpm = unsafe extern "C" fn(Device, *mut FanSpeedInfo) -> i32;
 type FnU32 = unsafe extern "C" fn(Device, *mut u32) -> i32;
 type FnKindU32 = unsafe extern "C" fn(Device, u32, *mut u32) -> i32;
 type FnProcUtil = unsafe extern "C" fn(Device, *mut ProcUtil, *mut u32, u64) -> i32;
@@ -81,6 +90,8 @@ pub struct Nvml {
     power: Option<FnU32>,
     limit: Option<FnU32>,
     fan: Option<FnU32>,
+    fan_count: Option<FnU32>,
+    fan_rpm: Option<FnFanRpm>,
     temp: Option<FnKindU32>,
     clock: Option<FnKindU32>,
     max_clock: Option<FnKindU32>,
@@ -135,6 +146,8 @@ impl Nvml {
                 power: sym(lib, b"nvmlDeviceGetPowerUsage\0"),
                 limit: sym(lib, b"nvmlDeviceGetEnforcedPowerLimit\0"),
                 fan: sym(lib, b"nvmlDeviceGetFanSpeed\0"),
+                fan_count: sym(lib, b"nvmlDeviceGetNumFans\0"),
+                fan_rpm: sym(lib, b"nvmlDeviceGetFanSpeedRPM\0"),
                 temp: sym(lib, b"nvmlDeviceGetTemperature\0"),
                 clock: sym(lib, b"nvmlDeviceGetClockInfo\0"),
                 max_clock: sym(lib, b"nvmlDeviceGetMaxClockInfo\0"),
@@ -199,6 +212,21 @@ impl Nvml {
         let mem_ok = self.mem.map_or(false, |f| unsafe { f(dev, &mut m) } == 0);
         let watts = |mw: u32| Some(mw).filter(|mw| *mw > 0 && *mw < 2_000_000).map(|mw| mw as f32 / 1000.0);
         let valid = |m: &u32| *m > 0 && *m < 50_000;
+        let fan_pct = get(self.fan).filter(|f| *f <= 100);
+        // measured speeds, drivers from 2025 on; laptops answer "not supported"
+        let mut fans: Vec<u32> = Vec::new();
+        if let Some(f) = self.fan_rpm {
+            for fan in 0..get(self.fan_count).unwrap_or(1).min(5) {
+                let mut i = FanSpeedInfo { version: std::mem::size_of::<FanSpeedInfo>() as u32 | (1 << 24), fan, speed: 0 };
+                if unsafe { f(dev, &mut i) } == 0 && i.speed < 20_000 {
+                    fans.push(i.speed);
+                }
+            }
+        }
+        // all zeros: stopped fans only when the duty is 0 as well, else no tachometer
+        if fans.iter().all(|r| *r == 0) && fan_pct != Some(0) {
+            fans.clear();
+        }
         GpuSample {
             load,
             vram_used: if mem_ok { m.used } else { 0 },
@@ -210,7 +238,9 @@ impl Nvml {
             mem_max_mhz: kind(self.max_clock, NVML_CLOCK_MEM).filter(valid),
             power_w: get(self.power).and_then(watts),
             power_limit_w: get(self.limit).and_then(watts),
-            fan_pct: get(self.fan).filter(|f| *f <= 100),
+            fan_pct,
+            fan_rpm: fans.first().copied(),
+            fans_rpm: if fans.len() > 1 { fans } else { Vec::new() },
             ..Default::default()
         }
     }
