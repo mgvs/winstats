@@ -174,6 +174,61 @@ pub fn discrete_states(states: &[(u32, u32, u8)], igpu_vendor: Option<u32>) -> V
     out
 }
 
+/// What an engine of a GPU does, from the "engtype" of its GPU Engine counters. Drivers name
+/// their engines freely ("Compute_0", "Cuda", "High Priority Compute"): alike ones are one kind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Engine {
+    Graphics,
+    Compute,
+    Copy,
+    Decode,
+    Encode,
+    /// decodes and encodes (AMD)
+    Codec,
+    Other,
+}
+
+impl Engine {
+    const ALL: [Engine; 7] = [Engine::Graphics, Engine::Compute, Engine::Copy, Engine::Decode, Engine::Encode, Engine::Codec, Engine::Other];
+
+    pub fn from_counter(engtype: &str) -> Engine {
+        let s = engtype.to_ascii_lowercase();
+        let has = |w: &str| s.contains(w);
+        if has("3d") {
+            Engine::Graphics
+        } else if has("compute") || has("cuda") {
+            Engine::Compute
+        } else if has("copy") {
+            Engine::Copy
+        } else if has("codec") {
+            Engine::Codec
+        } else if has("decode") {
+            Engine::Decode
+        } else if has("encode") {
+            Engine::Encode
+        } else {
+            Engine::Other
+        }
+    }
+
+    /// Its name between machines (`EngineSample::id`).
+    pub fn id(self) -> &'static str {
+        match self {
+            Engine::Graphics => "3d",
+            Engine::Compute => "compute",
+            Engine::Copy => "copy",
+            Engine::Decode => "decode",
+            Engine::Encode => "encode",
+            Engine::Codec => "codec",
+            Engine::Other => "other",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Engine> {
+        Engine::ALL.into_iter().find(|e| e.id() == id)
+    }
+}
+
 impl AdapterInfo {
     pub fn vendor(&self) -> &'static str {
         match self.vendor_id {
@@ -347,6 +402,15 @@ impl Gpu {
             }
         }
         best.or_else(|| loads.values().cloned().reduce(f32::max))
+    }
+
+    /// Load of each kind of engine the shown adapter has, in a fixed order.
+    pub fn engines(&self, all: &std::collections::HashMap<(u64, Engine), f32>) -> Vec<(Engine, f32)> {
+        let Some(p) = self.primary() else { return Vec::new() };
+        Engine::ALL
+            .into_iter()
+            .filter_map(|e| Some((e, self.luids_of(p.luid).filter_map(|l| all.get(&(l, e)).copied()).reduce(f32::max)?)))
+            .collect()
     }
 
     /// Dedicated memory in use per LUID from the per-tick counters.
@@ -523,6 +587,18 @@ fn sensor_loop(st: std::sync::Arc<(std::sync::Mutex<SensorState>, std::sync::Con
 mod power_state_tests {
     fn ad(name: &str, vendor_id: u32, device_id: u32, dedicated: u64, luid: u64) -> super::AdapterInfo {
         super::AdapterInfo { name: name.into(), vendor_id, device_id, dedicated, driver: String::new(), luid, enabled: true, load: None, perf: Default::default(), dedicated_used: None, shared_used: None, d_state: None }
+    }
+
+    #[test]
+    fn engine_kinds() {
+        use super::Engine::{self, *};
+        for (name, kind) in [("3D", Graphics), ("High Priority 3D", Graphics), ("Compute_0", Compute), ("High Priority Compute", Compute), ("Cuda", Compute), ("Copy", Copy), ("VideoDecode", Decode), ("VideoEncode", Encode), ("Video Codec 0", Codec), ("VideoProcessing", Other), ("Security", Other), ("", Other)] {
+            assert_eq!(Engine::from_counter(name), kind, "{name}");
+        }
+        for e in Engine::ALL {
+            assert_eq!(Engine::from_id(e.id()), Some(e));
+        }
+        assert_eq!(Engine::from_id("later"), None);
     }
 
     #[test]

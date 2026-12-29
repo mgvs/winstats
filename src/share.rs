@@ -130,6 +130,7 @@ fn snapshot_from(d: &MetricsData, seq: u64) -> Snapshot {
             pcie_width: d.gpu_perf.pcie_width,
             pcie_max_gen: d.gpu_perf.pcie_max_gen,
             pcie_max_width: d.gpu_perf.pcie_max_width,
+            engines: d.gpu_engines.iter().map(|(e, load)| EngineSample { id: e.id().into(), load: *load }).collect(),
         }),
         battery: d.battery.map(|b| {
             let det = d.battery_detail.unwrap_or_default();

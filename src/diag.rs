@@ -44,6 +44,7 @@ pub fn run(path: &str) {
     for a in &d.gpu_adapters {
         let _ = writeln!(out, "adapter: {} {:04X}:{:04X} dedicated {} driver {} luid {:x} enabled {} load {:?} mem {:?}/{:?}", a.name, a.vendor_id, a.device_id, a.dedicated, a.driver, a.luid, a.enabled, a.load, a.dedicated_used, a.shared_used);
     }
+    let _ = writeln!(out, "engines: {:?}", d.gpu_engines);
     let _ = writeln!(out, "sensors: {:?}", d.gpu_perf);
     let _ = writeln!(out, "vram (DXGI) used {} budget {} total {}", d.vram_used, d.vram_budget, d.vram_total);
     if d.gpu_adapters.iter().any(|a| a.vendor_id == 0x1002) {

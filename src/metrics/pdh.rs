@@ -1,6 +1,7 @@
 //! Performance-counter based metrics: disk throughput and GPU utilisation
 //! (the same "GPU Engine" counters Task Manager reads).
 
+use super::gpu::Engine;
 use crate::util::{pcwstr, wide};
 use std::collections::HashMap;
 use windows::Win32::System::Performance::*;
@@ -25,6 +26,9 @@ pub struct Pdh {
     /// Per adapter LUID: the busiest engine type in 0..1; empty when the GPU counters are
     /// unavailable (VMs, old drivers).
     pub gpu_loads: HashMap<u64, f32>,
+    /// Per adapter LUID and kind of engine: its load, 0..1. A kind seen once stays, at 0 while no
+    /// process has an engine of that kind open.
+    pub gpu_engines: HashMap<(u64, Engine), f32>,
     /// Per adapter LUID: dedicated memory in use, bytes. A sleeping laptop GPU holds none, and
     /// reading the counter does not wake it.
     pub gpu_dedicated: HashMap<u64, u64>,
@@ -57,7 +61,7 @@ impl Pdh {
             let gpu_mem = add(r"\GPU Adapter Memory(*)\Dedicated Usage");
             let gpu_shared_mem = add(r"\GPU Adapter Memory(*)\Shared Usage");
             let _ = PdhCollectQueryData(query);
-            Some(Self { query, disk_read, disk_write, gpu, gpu_mem, gpu_shared_mem, disk_read_all, disk_write_all, cpu_perf, cpu_base, disk_read_bps: 0.0, disk_write_bps: 0.0, gpu_loads: HashMap::new(), gpu_dedicated: HashMap::new(), gpu_shared: HashMap::new() })
+            Some(Self { query, disk_read, disk_write, gpu, gpu_mem, gpu_shared_mem, disk_read_all, disk_write_all, cpu_perf, cpu_base, disk_read_bps: 0.0, disk_write_bps: 0.0, gpu_loads: HashMap::new(), gpu_engines: HashMap::new(), gpu_dedicated: HashMap::new(), gpu_shared: HashMap::new() })
         }
     }
 
@@ -137,9 +141,9 @@ impl Pdh {
         if r == 0 { Some(unsafe { v.Anonymous.doubleValue }) } else { None }
     }
 
-    /// Task Manager style, per adapter: sum utilisation per engine type, report the busiest one.
+    /// Task Manager style: utilisation in percent summed per (adapter LUID, engine type).
     /// Instances look like "pid_1234_luid_0x00000000_0x0000D1C9_phys_0_eng_3_engtype_3D".
-    fn gpu_values(counter: isize) -> Option<HashMap<u64, f32>> {
+    fn gpu_values(counter: isize) -> Option<HashMap<(u64, String), f64>> {
         unsafe {
             let mut size = 0u32;
             let mut count = 0u32;
@@ -163,13 +167,7 @@ impl Pdh {
                 let engtype = name.rsplit("engtype_").next().unwrap_or("").to_string();
                 *per_type.entry((luid_of(&name), engtype)).or_default() += it.FmtValue.Anonymous.doubleValue;
             }
-            let mut out: HashMap<u64, f32> = HashMap::new();
-            for ((luid, _), v) in per_type {
-                let v = (v / 100.0).clamp(0.0, 1.0) as f32;
-                let e = out.entry(luid).or_insert(0.0);
-                *e = e.max(v);
-            }
-            Some(out)
+            Some(per_type)
         }
     }
 
@@ -205,8 +203,10 @@ impl Pdh {
             self.disk_write_bps = v;
         }
         if let Some(g) = self.gpu {
-            if let Some(v) = Self::gpu_values(g) {
-                self.gpu_loads = v;
+            if let Some(types) = Self::gpu_values(g) {
+                self.gpu_loads = busiest(types.iter().map(|((luid, _), v)| (*luid, *v)));
+                self.gpu_engines.values_mut().for_each(|v| *v = 0.0);
+                self.gpu_engines.extend(busiest(types.iter().map(|((luid, ty), v)| ((*luid, Engine::from_counter(ty)), *v))));
             }
         }
         if let Some(c) = self.gpu_mem {
@@ -224,6 +224,17 @@ impl Pdh {
             self.gpu_shared = m;
         }
     }
+}
+
+/// The highest of the percentages that share a key, as 0..1.
+fn busiest<K: Eq + std::hash::Hash>(values: impl Iterator<Item = (K, f64)>) -> HashMap<K, f32> {
+    let mut out: HashMap<K, f32> = HashMap::new();
+    for (key, v) in values {
+        let v = (v / 100.0).clamp(0.0, 1.0) as f32;
+        let e = out.entry(key).or_insert(0.0);
+        *e = e.max(v);
+    }
+    out
 }
 
 /// The process id in a GPU Engine / GPU Process Memory instance name ("pid_1234_luid_...").
@@ -388,5 +399,19 @@ impl Drop for Pdh {
         unsafe {
             PdhCloseQuery(self.query);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn load_is_the_busiest_engine() {
+        let types = [((1u64, "3D"), 40.0), ((1, "Compute_0"), 20.0), ((1, "Compute_1"), 65.0), ((2, "Copy"), 130.0)];
+        let loads = busiest(types.iter().map(|((l, _), v)| (*l, *v)));
+        assert_eq!((loads[&1], loads[&2]), (0.65, 1.0));
+        let engines = busiest(types.iter().map(|((l, t), v)| ((*l, Engine::from_counter(t)), *v)));
+        assert_eq!((engines[&(1, Engine::Graphics)], engines[&(1, Engine::Compute)], engines[&(2, Engine::Copy)]), (0.4, 0.65, 1.0));
     }
 }

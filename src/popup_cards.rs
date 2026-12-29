@@ -221,4 +221,73 @@ mod style_tests {
         all.save_bmp(&out.join("npu.bmp"), Color::rgb(0x80, 0x80, 0x80)).unwrap();
         crate::i18n::set_language("en");
     }
+
+    /// `cargo test gpu_preview -- --ignored`: the GPU popup with a made-up load, its fold closed
+    /// and open, to target/previews/gpu.bmp.
+    #[test]
+    #[ignore]
+    fn gpu_preview() {
+        use super::super::{draw_gpu, Ui};
+        use crate::canvas::{Canvas, Color};
+        use crate::metrics::gpu::{AdapterInfo, Engine};
+        use crate::widgets::{ColorMode, Theme};
+        let out = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join("previews");
+        std::fs::create_dir_all(&out).unwrap();
+        crate::i18n::set_language("ru");
+        let mut d = crate::metrics::MetricsData::default();
+        d.gpu_available = true;
+        d.top_n = 5;
+        let card = AdapterInfo { name: "NVIDIA GeForce RTX 4070".into(), vendor_id: 0x10DE, device_id: 0x2786, dedicated: 12 << 30, driver: "32.0.15.6094".into(), luid: 1, enabled: true, load: Some(0.62), perf: Default::default(), dedicated_used: Some(5 << 30), shared_used: Some(300 << 20), d_state: Some(0) };
+        d.gpu_primary = Some(card.clone());
+        d.gpu_adapters = vec![card];
+        for i in 0..120 {
+            crate::metrics::push(&mut d.gpu_history, 0.55 + (i % 7) as f32 * 0.01);
+            crate::metrics::push(&mut d.vram_history, 0.42);
+        }
+        d.gpu = Some(0.62);
+        d.gpu_engines = vec![(Engine::Graphics, 0.62), (Engine::Compute, 0.08), (Engine::Copy, 0.03), (Engine::Decode, 0.21), (Engine::Encode, 0.34), (Engine::Other, 0.0)];
+        d.gpu_perf = crate::metrics::gpuperf::Perf { temp: Some(61.0), core_mhz: Some(2475), mem_mhz: Some(10501), power_w: Some(142.0), power_limit_w: Some(200.0), fan_pct: Some(38), ..Default::default() };
+        let mut sheet: Vec<Canvas> = Vec::new();
+        for light in [false, true] {
+            let (text, dim) = if light { (Color::rgb(0x1B, 0x1B, 0x1B), Color::rgba(0x1B, 0x1B, 0x1B, 165)) } else { (Color::rgb(255, 255, 255), Color::rgba(255, 255, 255, 197)) };
+            let theme = Theme {
+                text, dim, accent: crate::widgets::named_color("blue").unwrap(), outline: None, light, scale: 1.25, inner_h: 30, labels: true, font_scale: 1.0, split_pe: true, chart_w: 48.0, bar_w: 3.0,
+                modes: [ColorMode::Accent; crate::widgets::MODULE_COUNT], label: None, net_rx: true, net_tx: true, net_bits: false, net_upload_first: false, temp_f: false, animate: false, battery_hours: 6, style: crate::style::Style::Windows, battery_view: Default::default(),
+            };
+            let w = theme.s(400.0 - 28.0);
+            let mut c = Canvas::new();
+            c.resize(w, theme.s(900.0));
+            c.clear();
+            let mut icons = crate::procicon::IconCache::default();
+            let (mut locks, mut frozen) = (Vec::new(), None);
+            let mut expanded = std::collections::HashSet::new();
+            if light {
+                expanded.insert("more:gpu".to_string());
+            }
+            let mut ui = Ui { c: &mut c, t: &theme, w, y: 0, hover: None, pie: None, tips: Vec::new(), hits: Vec::new(), icons: &mut icons, indent: 0, locks: &mut locks, frozen: &mut frozen, expanded: &expanded, proc_filter: (true, true), mem_bar: false, gpu_by_vram: false, charts: Vec::new(), last_chart: (0, 0, 0, 0), ages: (0.0, 1.0), mouse: None, copied: None, anim: None, anim_bg: Vec::new(), phase: 0.4, max_rows: None, ping_edit: None, flipped: Box::leak(Box::new(std::collections::HashSet::new())), fold_open: false, fold: Vec::new(), order: &[], drag: None, frows: Vec::new() };
+            draw_gpu(&mut ui, &d);
+            let used = ui.y;
+            let pad = theme.s(14.0);
+            let mut card = Canvas::new();
+            card.resize(w + pad * 2, used + pad * 2);
+            card.clear();
+            let bg = if light { Color::rgb(0xEE, 0xEE, 0xEE) } else { Color::rgb(0x1C, 0x1C, 0x1C) };
+            card.fill_rect(0, 0, w + pad * 2, used + pad * 2, bg);
+            card.blit_rect(&c, 0, 0, w, used, pad, pad);
+            sheet.push(card);
+        }
+        let gap = 16;
+        let width: i32 = sheet.iter().map(|c| c.w + gap).sum();
+        let height = sheet.iter().map(|c| c.h).max().unwrap();
+        let mut all = Canvas::new();
+        all.resize(width, height);
+        all.clear();
+        let mut x = 0;
+        for c in &sheet {
+            all.blit_rect(c, 0, 0, c.w, c.h, x, 0);
+            x += c.w + gap;
+        }
+        all.save_bmp(&out.join("gpu.bmp"), Color::rgb(0x80, 0x80, 0x80)).unwrap();
+        crate::i18n::set_language("en");
+    }
 }
