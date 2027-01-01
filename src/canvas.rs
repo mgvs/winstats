@@ -138,6 +138,19 @@ impl Canvas {
     }
 
     pub fn fill_rect(&mut self, x: i32, y: i32, w: i32, h: i32, c: Color) {
+        if c.a == 255 {
+            // opaque: the same pixels blend_px would produce, written row by row
+            let (x0, x1) = (x.max(0), (x + w).min(self.w));
+            if x1 <= x0 {
+                return;
+            }
+            let v = 0xFF00_0000 | (c.r as u32) << 16 | (c.g as u32) << 8 | c.b as u32;
+            for yy in y.max(0)..(y + h).min(self.h) {
+                let row = (yy * self.w) as usize;
+                self.px[row + x0 as usize..row + x1 as usize].fill(v);
+            }
+            return;
+        }
         for yy in y.max(0)..(y + h).min(self.h) {
             for xx in x.max(0)..(x + w).min(self.w) {
                 self.blend_px(xx, yy, c, 1.0);
@@ -247,6 +260,12 @@ impl Canvas {
     /// antialiased line of `width` px over a fill fading from `fill_alpha` at the line to nothing
     /// at the bottom.
     pub fn area_chart(&mut self, x: i32, y: i32, w: i32, h: i32, values: &[f32], line: Color, fill_alpha: f32, width: f32) {
+        self.area_chart_ex(x, y, w, h, values, line, fill_alpha, false, false, width)
+    }
+
+    /// `area_chart` with an even fill (`flat`) or hanging down from the top edge (`down`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn area_chart_ex(&mut self, x: i32, y: i32, w: i32, h: i32, values: &[f32], line: Color, fill_alpha: f32, flat: bool, down: bool, width: f32) {
         if w <= 1 || h <= 1 || values.is_empty() {
             return;
         }
@@ -266,29 +285,103 @@ impl Canvas {
             values[n.saturating_sub(w as usize)..].to_vec()
         };
         let x0 = x + w - cols.len() as i32;
-        let bottom = (y + h) as f32;
-        let top_of = |v: f32| bottom - v.clamp(0.0, 1.0) * (h as f32 - width);
-        for (i, v) in cols.iter().enumerate() {
-            let cx = x0 + i as i32;
-            let ty = top_of(*v);
-            let span = bottom - ty;
-            if span <= 0.0 {
-                continue;
-            }
-            for yy in (ty.floor() as i32).max(y)..(y + h) {
-                let cov = ((yy as f32 + 1.0).min(bottom) - (yy as f32).max(ty)).clamp(0.0, 1.0);
-                // fade towards the bottom
-                let k = 1.0 - ((yy as f32 - ty) / h as f32).clamp(0.0, 1.0);
-                let a = fill_alpha * (0.25 + 0.75 * k * k);
-                if cov > 0.0 {
-                    self.blend_px(cx, yy, line, cov * a);
+        let (top, bottom) = (y as f32, (y + h) as f32);
+        let depth = |v: f32| v.clamp(0.0, 1.0) * (h as f32 - width);
+        let edge = |v: f32| if down { top + depth(v) } else { bottom - depth(v) };
+        if fill_alpha > 0.0 {
+            // the fade runs from the highest point to the base, the same in every column: from
+            // each column's own top the slopes would show as stripes
+            let peak = edge(cols.iter().fold(0.0f32, |a, b| a.max(*b)));
+            let span = if down { peak - top } else { bottom - peak }.max(1.0);
+            for (i, v) in cols.iter().enumerate() {
+                let cx = x0 + i as i32;
+                let (from, to) = if down { (top, edge(*v)) } else { (edge(*v), bottom) };
+                if to <= from {
+                    continue;
+                }
+                for yy in (from.floor() as i32).max(y)..(to.ceil() as i32).min(y + h) {
+                    let cov = ((yy as f32 + 1.0).min(to) - (yy as f32).max(from)).clamp(0.0, 1.0);
+                    let far = if down { peak - yy as f32 } else { yy as f32 - peak };
+                    let k = 1.0 - (far / span).clamp(0.0, 1.0);
+                    let a = if flat { fill_alpha } else { fill_alpha * (0.12 + 0.88 * k) };
+                    if cov > 0.0 {
+                        self.blend_px(cx, yy, line, cov * a);
+                    }
                 }
             }
         }
         for i in 1..cols.len() {
             let (ax, bx) = ((x0 + i as i32 - 1) as f32 + 0.5, (x0 + i as i32) as f32 + 0.5);
-            self.draw_line(ax, top_of(cols[i - 1]), bx, top_of(cols[i]), width, line);
+            self.draw_line(ax, edge(cols[i - 1]), bx, edge(cols[i]), width, line);
         }
+    }
+
+    /// A piece of a ring between the radii `inner` and `r`; angles as in `fill_pie`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fill_ring(&mut self, cx: f32, cy: f32, r: f32, inner: f32, start: f32, end: f32, c: Color) {
+        let tau = std::f32::consts::PI * 2.0;
+        let full = end - start >= tau - 1e-4;
+        for y in (cy - r - 1.0).floor() as i32..=(cy + r + 1.0).ceil() as i32 {
+            for x in (cx - r - 1.0).floor() as i32..=(cx + r + 1.0).ceil() as i32 {
+                let (dx, dy) = (x as f32 + 0.5 - cx, y as f32 + 0.5 - cy);
+                let d = (dx * dx + dy * dy).sqrt();
+                let radial = (r - d + 0.5).clamp(0.0, 1.0) * (d - inner + 0.5).clamp(0.0, 1.0);
+                if radial <= 0.0 {
+                    continue;
+                }
+                let mut cov = 1.0;
+                if !full {
+                    // the straight ends: how far past each the pixel is, in pixels
+                    let mut a = dx.atan2(-dy);
+                    if a < 0.0 {
+                        a += tau;
+                    }
+                    let near = |edge: f32| {
+                        let k = (a - edge + std::f32::consts::PI).rem_euclid(tau) - std::f32::consts::PI;
+                        k * d
+                    };
+                    let mid = (start + end) / 2.0;
+                    let side = if (a - mid + std::f32::consts::PI).rem_euclid(tau) < std::f32::consts::PI { near(start) } else { -near(end) };
+                    // `side` is taken against the nearer end
+                    cov = (side + 0.5).clamp(0.0, 1.0);
+                }
+                if cov > 0.0 {
+                    self.blend_px(x, y, c, cov * radial);
+                }
+            }
+        }
+    }
+
+    /// Put `c` under what is already drawn, inside a rounded rectangle: a card's background once
+    /// the card's content, and so its height, is known.
+    pub fn under_round_rect(&mut self, x: i32, y: i32, w: i32, h: i32, r: f32, fill: Color, stroke: Option<Color>) {
+        let r = r.min(w as f32 / 2.0).min(h as f32 / 2.0).max(0.0);
+        for yy in y.max(0)..(y + h).min(self.h) {
+            for xx in x.max(0)..(x + w).min(self.w) {
+                let outer = round_rect_coverage(xx, yy, x, y, w, h, r);
+                if outer <= 0.0 {
+                    continue;
+                }
+                if let Some(s) = stroke {
+                    let inner = round_rect_coverage(xx, yy, x + 1, y + 1, w - 2, h - 2, (r - 1.0).max(0.0));
+                    self.under_px(xx, yy, s, (outer - inner).clamp(0.0, 1.0));
+                }
+                self.under_px(xx, yy, fill, outer);
+            }
+        }
+    }
+
+    #[inline]
+    fn under_px(&mut self, x: i32, y: i32, c: Color, coverage: f32) {
+        let idx = (y * self.w + x) as usize;
+        let d = self.px[idx];
+        let room = 255 - (d >> 24);
+        if room == 0 || coverage <= 0.0 {
+            return;
+        }
+        let a = c.a as f32 / 255.0 * coverage * room as f32 / 255.0;
+        let ch = |shift: u32, v: f32| (((d >> shift) & 0xFF) as f32 + v * a).round().min(255.0) as u32;
+        self.px[idx] = ch(24, 255.0) << 24 | ch(16, c.r as f32) << 16 | ch(8, c.g as f32) << 8 | ch(0, c.b as f32);
     }
 
     /// Pie slice: angles in radians, 0 at 12 o'clock, clockwise; `start <= end`, end - start <= 2π.
@@ -358,8 +451,16 @@ impl Canvas {
         let (cx, cy) = (x as f32 + w as f32 / 2.0, (y + dy) as f32 + h as f32 / 2.0);
         let (hx, hy) = (w as f32 / 2.0 - r, h as f32 / 2.0 - r);
         let b = blur.ceil() as i32;
+        // rows where the card covers its whole width (away from the rounded corners, with a
+        // pixel to spare): the shadow is hidden there, so those pixels are skipped
+        let rc = r.ceil() as i32 + 1;
+        let (in_y0, in_y1, in_x0, in_x1) = (y + rc, y + h - rc, x + 1, x + w - 1);
         for yy in (y + dy - b).max(0)..(y + dy + h + b).min(self.h) {
+            let hidden = yy >= in_y0 && yy < in_y1;
             for xx in (x - b).max(0)..(x + w + b).min(self.w) {
+                if hidden && xx >= in_x0 && xx < in_x1 {
+                    continue;
+                }
                 let qx = (xx as f32 + 0.5 - cx).abs() - hx;
                 let qy = (yy as f32 + 0.5 - cy).abs() - hy;
                 let d = (qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r).max(0.0);
@@ -583,22 +684,29 @@ impl Canvas {
 
     /// Composite a rectangle of another canvas onto this one at (dx, dy).
     pub fn blit_rect(&mut self, src: &Canvas, sx: i32, sy: i32, w: i32, h: i32, dx: i32, dy: i32) {
+        // the columns that are inside both canvases, worked out once instead of per pixel
+        let x_lo = 0.max(-sx).max(-dx);
+        let x_hi = w.min(src.w - sx).min(self.w - dx);
+        if x_hi <= x_lo {
+            return;
+        }
         for yy in 0..h {
             let (ssy, ddy) = (sy + yy, dy + yy);
             if ssy < 0 || ssy >= src.h || ddy < 0 || ddy >= self.h {
                 continue;
             }
-            for xx in 0..w {
-                let (ssx, ddx) = (sx + xx, dx + xx);
-                if ssx < 0 || ssx >= src.w || ddx < 0 || ddx >= self.w {
-                    continue;
-                }
-                let s = src.px[(ssy * src.w + ssx) as usize];
+            let (srow, drow) = ((ssy * src.w + sx) as usize, (ddy * self.w + dx) as usize);
+            for xx in x_lo..x_hi {
+                let s = src.px[srow + xx as usize];
                 let sa = (s >> 24) & 0xFF;
                 if sa == 0 {
                     continue;
                 }
-                let idx = (ddy * self.w + ddx) as usize;
+                let idx = drow + xx as usize;
+                if sa == 255 {
+                    self.px[idx] = s;
+                    continue;
+                }
                 let d = self.px[idx];
                 let inv = 255 - sa;
                 let ch = |shift: u32| ((s >> shift) & 0xFF) + ((d >> shift) & 0xFF) * inv / 255;
@@ -905,12 +1013,21 @@ struct TextRenderer {
 }
 
 impl TextRenderer {
+    /// The memory DC comes with the first text: a canvas that never draws any (a picture, a
+    /// buffer) costs no GDI object.
     fn new() -> Self {
-        Self { hdc: unsafe { CreateCompatibleDC(None) }, fonts: HashMap::new() }
+        Self { hdc: HDC::default(), fonts: HashMap::new() }
+    }
+
+    fn dc(&mut self) -> HDC {
+        if self.hdc.is_invalid() {
+            self.hdc = unsafe { CreateCompatibleDC(None) };
+        }
+        self.hdc
     }
 
     fn font(&mut self, spec: FontSpec) -> HFONT {
-        let hdc = self.hdc;
+        let hdc = self.dc();
         *self.fonts.entry(spec).or_insert_with(|| unsafe {
             let icons = spec.weight == FW_ICON;
             let face = wide(if icons { icon_face(hdc) } else { ui_face(hdc) });
@@ -957,9 +1074,10 @@ impl TextRenderer {
         let t: Vec<u16> = text.encode_utf16().collect();
         let mut sz = SIZE::default();
         unsafe {
-            let old = SelectObject(self.hdc, font);
-            let _ = GetTextExtentPoint32W(self.hdc, &t, &mut sz);
-            SelectObject(self.hdc, old);
+            let hdc = self.dc();
+            let old = SelectObject(hdc, font);
+            let _ = GetTextExtentPoint32W(hdc, &t, &mut sz);
+            SelectObject(hdc, old);
         }
         (sz.cx, sz.cy)
     }
@@ -1019,7 +1137,9 @@ impl Drop for TextRenderer {
             for (_, f) in self.fonts.drain() {
                 let _ = DeleteObject(f);
             }
-            let _ = DeleteDC(self.hdc);
+            if !self.hdc.is_invalid() {
+                let _ = DeleteDC(self.hdc);
+            }
         }
     }
 }

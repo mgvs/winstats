@@ -6,7 +6,7 @@
 use windows::Win32::Graphics::Dxgi::*;
 use windows::core::Interface;
 
-#[derive(Clone, Debug)]
+#[derive(Default, Clone, Debug)]
 pub struct AdapterInfo {
     pub name: String,
     pub vendor_id: u32,

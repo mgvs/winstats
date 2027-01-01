@@ -57,21 +57,60 @@ pub fn dot(c: Color, dpi: u32) -> Option<HBITMAP> {
     mark(c, dpi, true)
 }
 
-fn mark(c: Color, dpi: u32, round: bool) -> Option<HBITMAP> {
+/// A line icon in the menu's text colour, for the check column.
+pub fn icon(i: crate::icons::Icon, dpi: u32) -> Option<HBITMAP> {
     let s = check_size(dpi);
+    let c = if DARK.with(|d| d.get()) {
+        Color::rgb(255, 255, 255)
+    } else {
+        let v = unsafe { GetSysColor(COLOR_MENUTEXT) };
+        Color::rgb(v as u8, (v >> 8) as u8, (v >> 16) as u8)
+    };
+    let hbm = bitmap(s, &i.pixels(s, c))?;
+    BITMAPS.with(|b| b.borrow_mut().push(hbm));
+    Some(hbm)
+}
+
+thread_local! {
+    static DARK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Menus dark or light with the app's theme (Windows 10 1903 and newer; older ones have light
+/// menus only). uxtheme exports this by number: Explorer and many programs use it.
+pub fn set_dark(dark: bool) {
+    if crate::util::windows_build() < 18362 || DARK.with(|d| d.replace(dark)) == dark {
+        return;
+    }
+    type SetMode = unsafe extern "system" fn(i32) -> i32;
+    type Flush = unsafe extern "system" fn();
+    use windows::Win32::System::LibraryLoader::GetProcAddress;
+    let ordinal = |n: usize| windows::core::PCSTR(n as *const u8);
+    if let Some(ux) = crate::util::load_system_dll(windows::core::w!("uxtheme.dll")) {
+        unsafe {
+            if let (Some(mode), Some(flush)) = (GetProcAddress(ux, ordinal(135)), GetProcAddress(ux, ordinal(136))) {
+                let mode: SetMode = std::mem::transmute(mode);
+                let flush: Flush = std::mem::transmute(flush);
+                // 2 = dark, 0 = as without this call: light
+                mode(if dark { 2 } else { 0 });
+                flush();
+            }
+        }
+    }
+}
+
+/// Icons and check marks share one column in this menu and its submenus.
+pub unsafe fn one_column(menu: HMENU) {
+    let info = MENUINFO { cbSize: std::mem::size_of::<MENUINFO>() as u32, fMask: MIM_STYLE, dwStyle: MNS_CHECKORBMP, ..Default::default() };
+    let _ = unsafe { SetMenuInfo(menu, &info) };
+}
+
+/// `s` x `s` premultiplied pixels as a bitmap for a menu item.
+fn bitmap(s: i32, pixels: &[u32]) -> Option<HBITMAP> {
+    let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
     let bmi = BITMAPINFO {
-        bmiHeader: BITMAPINFOHEADER {
-            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: s,
-            biHeight: -s,
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: BI_RGB.0,
-            ..Default::default()
-        },
+        bmiHeader: BITMAPINFOHEADER { biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32, biWidth: s, biHeight: -s, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB.0, ..Default::default() },
         ..Default::default()
     };
-    let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
     let hbm = unsafe { CreateDIBSection(None, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) }.ok()?;
     if bits.is_null() {
         unsafe {
@@ -79,7 +118,13 @@ fn mark(c: Color, dpi: u32, round: bool) -> Option<HBITMAP> {
         }
         return None;
     }
-    let px = unsafe { std::slice::from_raw_parts_mut(bits as *mut u32, (s * s) as usize) };
+    unsafe { std::slice::from_raw_parts_mut(bits as *mut u32, (s * s) as usize) }.copy_from_slice(&pixels[..(s * s) as usize]);
+    Some(hbm)
+}
+
+fn mark(c: Color, dpi: u32, round: bool) -> Option<HBITMAP> {
+    let s = check_size(dpi);
+    let mut px = vec![0u32; (s * s) as usize];
     let rim = Color::rgb((c.r as u32 * 7 / 10) as u8, (c.g as u32 * 7 / 10) as u8, (c.b as u32 * 7 / 10) as u8);
     let half = s as f32 / 2.0;
     let radius = (s as f32 * 0.28).max(2.0);
@@ -120,6 +165,7 @@ fn mark(c: Color, dpi: u32, round: bool) -> Option<HBITMAP> {
             px[(y * s + x) as usize] = (a << 24) | (ch(c.r, rim.r) << 16) | (ch(c.g, rim.g) << 8) | ch(c.b, rim.b);
         }
     }
+    let hbm = bitmap(s, &px)?;
     BITMAPS.with(|b| b.borrow_mut().push(hbm));
     Some(hbm)
 }

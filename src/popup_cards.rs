@@ -1,50 +1,65 @@
 //! Shared popup components in the battery popup's card language.
 
 use super::{Action, Hit, Ui};
-use crate::canvas::{Color, FW_NORMAL, FW_SEMIBOLD};
+use crate::canvas::{Canvas, Color, FW_NORMAL};
+use crate::widgets::Theme;
 
-/// A row of equal buttons, the chosen one filled with the accent: (label, chosen, action,
-/// tooltip). A button without an action shows a state that cannot be chosen here (dimmed).
-pub fn segmented(ui: &mut Ui, items: &[(String, bool, Option<Action>, String)]) {
-    let n = items.len().max(1) as i32;
-    let gap = ui.t.s(4.0);
-    let w = (ui.w - gap * (n - 1)) / n;
+/// A strip of buttons, the chosen one raised: (label, chosen, action, tooltip). A button without
+/// an action shows a state that cannot be chosen here.
+pub(super) fn segmented(ui: &mut Ui, items: &[(String, bool, Option<Action>, String)]) {
+    let f = ui.font(12.0, FW_NORMAL);
+    let edge = ui.t.s(2.0);
     let h = ui.t.s(26.0);
-    let r = ui.t.s(6.0) as f32;
-    let f = ui.font(10.0, FW_NORMAL);
-    let fb = ui.font(10.0, FW_SEMIBOLD);
-    let (fill, stroke) = ui.t.style.card(ui.t.light);
-    let stroke = stroke.unwrap_or(ui.t.dim.alpha(0.22));
-    let top = ui.y;
-    for (i, (label, on, action, tip)) in items.iter().enumerate() {
-        let x = i as i32 * (w + gap);
-        let fixed = action.is_none();
-        if *on && fixed {
-            // in force, but set elsewhere: outlined in the accent
-            ui.c.fill_round_rect(x, top, w, h, r, ui.t.accent.alpha(0.18));
-            ui.c.stroke_round_rect_r(x, top, w, h, r, ui.t.accent);
-        } else if *on {
-            ui.c.fill_round_rect(x, top, w, h, r, ui.t.accent);
-        } else {
-            ui.c.fill_round_rect(x, top, w, h, r, fill);
-            ui.c.stroke_round_rect_r(x, top, w, h, r, stroke);
+    let texts: Vec<i32> = items.iter().map(|i| ui.c.measure_text(&i.0, f).0).collect();
+    let n = items.len().max(1) as i32;
+    // roomy, but never wider than the column
+    let free = ui.w - edge * (n + 1) - texts.iter().sum::<i32>();
+    let pad = (free / (2 * n)).clamp(ui.t.s(3.0), ui.t.s(12.0));
+    let total = texts.iter().sum::<i32>() + pad * 2 * n + edge * (n + 1);
+    let (top, r) = (ui.y, ui.t.s(3.0) as f32);
+    ui.c.fill_round_rect(ui.x0, top, total, h, ui.t.s(4.0) as f32, ui.t.text.alpha(0.07));
+    let mut x = ui.x0 + edge;
+    for ((label, on, action, tip), tw) in items.iter().zip(texts) {
+        let w = tw + pad * 2;
+        if *on {
+            ui.c.fill_round_rect(x, top + edge, w, h - edge * 2, r, if ui.t.light { Color::rgb(255, 255, 255) } else { Color::rgba(255, 255, 255, 38) });
+            ui.c.stroke_round_rect_r(x, top + edge, w, h - edge * 2, r, ui.t.text.alpha(0.13));
+        } else if action.is_some() && ui.over(x, top, w, h) {
+            ui.c.fill_round_rect(x, top + edge, w, h - edge * 2, r, ui.t.text.alpha(0.05));
         }
-        let font = if *on { fb } else { f };
-        let (tw, th) = ui.c.measure_text(label, font);
-        let tw = tw.min(w - ui.t.s(6.0));
-        // text on the accent: black or white, whichever reads
-        let a = ui.t.accent;
-        let lum = (0.2126 * a.r as f32 + 0.7152 * a.g as f32 + 0.0722 * a.b as f32) / 255.0;
-        let col = if *on && !fixed { if lum > 0.55 { Color::rgb(0, 0, 0) } else { Color::rgb(255, 255, 255) } } else if fixed { ui.t.dim } else { ui.t.text };
-        ui.clipped(label, x + (w - tw) / 2, top + (h - th) / 2, w - ui.t.s(6.0), font, col);
+        let th = ui.c.measure_text(label, f).1;
+        ui.c.draw_text(label, x + pad, top + (h - th) / 2, f, if *on { ui.t.text } else { ui.t.dim });
         if let Some(a) = action {
             ui.hits.push(Hit { x, y: top, w, h, action: a.clone() });
         }
         if !tip.is_empty() {
-            ui.tips.push(super::Tip { ax: None, x, y: top, w, h, font: ui.font(9.5, FW_NORMAL), text: tip.clone() });
+            ui.tips.push(super::Tip { ax: None, x, y: top, w, h, font: f, text: tip.clone() });
         }
+        x += w + edge;
     }
-    ui.y = top + h + ui.t.s(6.0);
+    ui.y = top + h + ui.t.s(8.0);
+}
+
+/// Black or white, whichever reads on `c`.
+pub fn on_color(c: Color) -> Color {
+    let lum = (0.2126 * c.r as f32 + 0.7152 * c.g as f32 + 0.0722 * c.b as f32) / 255.0;
+    if lum > 0.55 { Color::rgb(0, 0, 0) } else { Color::rgb(255, 255, 255) }
+}
+
+/// A Windows 11 toggle switch, 40 x 20.
+pub fn switch(c: &mut Canvas, t: &Theme, x: i32, y: i32, on: bool, hover: bool) {
+    let (w, h) = (t.s(40.0), t.s(20.0));
+    let r = h as f32 / 2.0;
+    let knob = t.s(if hover { 7.0 } else { 6.0 }) as f32;
+    let cy = y as f32 + r;
+    if on {
+        c.fill_round_rect(x, y, w, h, r, if hover { t.accent.alpha(0.9) } else { t.accent });
+        c.fill_circle((x + w) as f32 - r, cy, knob, on_color(t.accent));
+    } else {
+        c.fill_round_rect(x, y, w, h, r, t.text.alpha(if hover { 0.06 } else { 0.02 }));
+        c.stroke_round_rect_r(x, y, w, h, r, t.text.alpha(0.55));
+        c.fill_circle(x as f32 + r, cy, knob, t.text.alpha(0.6));
+    }
 }
 
 #[cfg(test)]
@@ -103,14 +118,15 @@ mod style_tests {
                     modes, label: None, net_rx: true, net_tx: true, net_bits: false, net_upload_first: false, temp_f: false, animate: true, battery_hours: 6, style, battery_view: Default::default(),
                 };
                 for kind in 0..2 {
-                    let w = theme.s(if kind == 0 { 400.0 } else { 300.0 } - 28.0);
+                    let w = theme.s(if kind == 0 { 400.0 } else { 360.0 } - 32.0);
                     let mut c = Canvas::new();
                     c.resize(w, theme.s(1000.0));
                     c.clear();
                     let mut icons = crate::procicon::IconCache::default();
                     let (mut locks, mut frozen) = (Vec::new(), None);
                     let expanded = std::collections::HashSet::new();
-                    let mut ui = Ui { c: &mut c, t: &theme, w, y: 0, hover: None, pie: None, tips: Vec::new(), hits: Vec::new(), icons: &mut icons, indent: 0, locks: &mut locks, frozen: &mut frozen, expanded: &expanded, proc_filter: (true, true), mem_bar: false, gpu_by_vram: false, charts: Vec::new(), last_chart: (0, 0, 0, 0), ages: (0.0, 1.0), mouse: None, copied: None, anim: None, anim_bg: Vec::new(), phase: 0.4, max_rows: None, ping_edit: None, flipped: Box::leak(Box::new(std::collections::HashSet::new())), fold_open: false, fold: Vec::new(), order: &[], drag: None, frows: Vec::new() };
+                    let mut ui = Ui::new(&mut c, &theme, w, &mut icons, &mut locks, &mut frozen, &expanded, Box::leak(Box::default()), &[], Box::leak(Box::default()));
+                    ui.gear = true;
                     if kind == 0 {
                         battery_view::draw(&mut ui, &m.data);
                     } else {
@@ -187,7 +203,8 @@ mod style_tests {
             let (mut locks, mut frozen) = (Vec::new(), None);
             let mut expanded = std::collections::HashSet::new();
             expanded.insert("more:npu".to_string());
-            let mut ui = Ui { c: &mut c, t: &theme, w, y: 0, hover: None, pie: None, tips: Vec::new(), hits: Vec::new(), icons: &mut icons, indent: 0, locks: &mut locks, frozen: &mut frozen, expanded: &expanded, proc_filter: (true, true), mem_bar: false, gpu_by_vram: false, charts: Vec::new(), last_chart: (0, 0, 0, 0), ages: (0.0, 1.0), mouse: None, copied: None, anim: None, anim_bg: Vec::new(), phase: 0.4, max_rows: None, ping_edit: None, flipped: Box::leak(Box::new(std::collections::HashSet::new())), fold_open: false, fold: Vec::new(), order: &[], drag: None, frows: Vec::new() };
+            let mut ui = Ui::new(&mut c, &theme, w, &mut icons, &mut locks, &mut frozen, &expanded, Box::leak(Box::default()), &[], Box::leak(Box::default()));
+                    ui.gear = true;
             draw_npu(&mut ui, &d);
             let used = ui.y;
             // the strip's NPU widgets under the popup
@@ -264,7 +281,8 @@ mod style_tests {
             if light {
                 expanded.insert("more:gpu".to_string());
             }
-            let mut ui = Ui { c: &mut c, t: &theme, w, y: 0, hover: None, pie: None, tips: Vec::new(), hits: Vec::new(), icons: &mut icons, indent: 0, locks: &mut locks, frozen: &mut frozen, expanded: &expanded, proc_filter: (true, true), mem_bar: false, gpu_by_vram: false, charts: Vec::new(), last_chart: (0, 0, 0, 0), ages: (0.0, 1.0), mouse: None, copied: None, anim: None, anim_bg: Vec::new(), phase: 0.4, max_rows: None, ping_edit: None, flipped: Box::leak(Box::new(std::collections::HashSet::new())), fold_open: false, fold: Vec::new(), order: &[], drag: None, frows: Vec::new() };
+            let mut ui = Ui::new(&mut c, &theme, w, &mut icons, &mut locks, &mut frozen, &expanded, Box::leak(Box::default()), &[], Box::leak(Box::default()));
+                    ui.gear = true;
             draw_gpu(&mut ui, &d);
             let used = ui.y;
             let pad = theme.s(14.0);

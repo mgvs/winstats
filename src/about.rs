@@ -16,14 +16,17 @@ pub const AUTHOR: &str = "Oleksandr Zhabotynskyi";
 pub const REPO_URL: &str = "https://github.com/mgvs/winstats";
 pub const LICENSE_URL: &str = "https://github.com/mgvs/winstats/blob/main/LICENSE";
 
-const W_DIP: f32 = 320.0;
-const H_DIP: f32 = 250.0;
+const W_DIP: f32 = 340.0;
+const H_DIP: f32 = 312.0;
+
+const CHECK: &str = "check";
 
 pub struct About {
     pub hwnd: HWND,
     canvas: Canvas,
     pub visible: bool,
-    /// clickable areas in window coords: (rect, url); an empty url is the close button
+    /// clickable areas in window coords: (rect, url); an empty url is the close button, `CHECK`
+    /// the button that looks for updates
     links: Vec<(RECT, &'static str)>,
 }
 
@@ -62,14 +65,18 @@ impl About {
 
     /// True when (x, y) in window coords is over a link (not the close button).
     pub fn is_link_at(&self, x: i32, y: i32) -> bool {
-        self.links.iter().any(|(r, u)| !u.is_empty() && x >= r.left && x < r.right && y >= r.top && y < r.bottom)
+        self.links.iter().any(|(r, u)| !u.is_empty() && *u != CHECK && x >= r.left && x < r.right && y >= r.top && y < r.bottom)
     }
 
-    /// Click at window coords: open a link or close.
-    pub fn click(&mut self, x: i32, y: i32) {
+    /// Click at window coords: open a link or close. True when updates are to be checked.
+    pub fn click(&mut self, x: i32, y: i32) -> bool {
         let hit = self.links.iter().find(|(r, _)| x >= r.left && x < r.right && y >= r.top && y < r.bottom).map(|(_, u)| *u);
         match hit {
             Some("") => self.hide(),
+            Some(CHECK) => {
+                self.hide();
+                return true;
+            }
             Some(url) => {
                 let verb = wide("open");
                 let u = wide(url);
@@ -79,37 +86,40 @@ impl About {
             }
             None => {}
         }
+        false
     }
 
-    pub fn show(&mut self, t: &Theme, light: bool) {
+    /// Draw the window; returns its size.
+    fn draw(&mut self, t: &Theme, light: bool) -> (i32, i32) {
         let w = t.s(W_DIP);
         let h = t.s(H_DIP);
         self.canvas.resize(w, h);
         self.canvas.clear();
         self.links.clear();
 
-        let bg = if light { Color::rgba(0xF9, 0xF9, 0xF9, 250) } else { Color::rgba(0x20, 0x20, 0x20, 250) };
-        let r = t.s(10.0) as f32;
+        let bg = if light { Color::rgba(0xF6, 0xF8, 0xFB, 252) } else { Color::rgba(0x2A, 0x2C, 0x30, 252) };
+        let r = t.s(8.0) as f32;
         self.canvas.fill_round_rect(0, 0, w, h, r, bg);
         self.canvas.stroke_round_rect_r(0, 0, w, h, r, t.dim.alpha(0.35));
 
-        // close button
-        let cf = FontSpec { px: t.s(13.0), weight: FW_NORMAL };
-        let (cw, ch) = self.canvas.measure_text("\u{2715}", cf);
-        let cx = w - t.s(14.0) - cw;
-        let cy = t.s(10.0);
-        self.canvas.draw_text("\u{2715}", cx, cy, cf, t.dim);
-        self.links.push((RECT { left: cx - t.s(8.0), top: cy - t.s(8.0), right: cx + cw + t.s(8.0), bottom: cy + ch + t.s(8.0) }, ""));
+        // title and close button
+        let cf = FontSpec { px: t.s(12.0), weight: FW_NORMAL };
+        let bar = t.s(34.0);
+        let th = self.canvas.measure_text("Ag", cf).1;
+        self.canvas.draw_text(&crate::i18n::t("menu.about"), t.s(16.0), (bar - th) / 2, cf, t.text);
+        let side = t.s(14.0);
+        crate::icons::Icon::Close.draw(&mut self.canvas, w - t.s(16.0) - side, (bar - side) / 2, side, t.text);
+        self.links.push((RECT { left: w - t.s(46.0), top: 0, right: w, bottom: bar }, ""));
 
         // logo: the executable's own icon
         let logo = t.s(64.0);
         let lx = (w - logo) / 2;
-        let ly = t.s(26.0);
+        let ly = t.s(44.0);
         if let Some(i) = crate::procicon::own_icon(logo) {
             self.canvas.draw_image(&i.px, i.w, i.h, lx, ly, logo, logo);
         }
 
-        let mut y = ly + logo + t.s(16.0);
+        let mut y = ly + logo + t.s(14.0);
         let centred = |c: &mut Canvas, text: &str, f: FontSpec, col: Color, y: &mut i32| -> RECT {
             let (tw, th) = c.measure_text(text, f);
             let x = (w - tw) / 2;
@@ -119,19 +129,33 @@ impl About {
             rc
         };
 
+        let small = FontSpec { px: t.s(12.0), weight: FW_NORMAL };
+        let body = FontSpec { px: t.s(14.0), weight: FW_NORMAL };
         centred(&mut self.canvas, NAME, FontSpec { px: t.s(20.0), weight: FW_SEMIBOLD }, t.text, &mut y);
+        y += t.s(4.0);
+        centred(&mut self.canvas, &crate::i18n::tf("about.version", &[("v", VERSION)]), body, t.text, &mut y);
         y += t.s(6.0);
-        centred(&mut self.canvas, &crate::i18n::tf("about.version", &[("v", VERSION)]), FontSpec { px: t.s(11.0), weight: FW_NORMAL }, t.text, &mut y);
-        y += t.s(4.0);
-        centred(&mut self.canvas, &format!("\u{00A9} {AUTHOR} {}", year()), FontSpec { px: t.s(11.0), weight: FW_NORMAL }, t.dim, &mut y);
-        y += t.s(14.0);
-        let lf = FontSpec { px: t.s(11.0), weight: FW_NORMAL };
-        let rc = centred(&mut self.canvas, "github.com/mgvs/winstats", lf, t.accent, &mut y);
-        self.links.push((pad_rect(rc, t.s(6.0)), REPO_URL));
-        y += t.s(4.0);
-        let rc = centred(&mut self.canvas, &crate::i18n::t("about.license"), lf, t.accent, &mut y);
-        self.links.push((pad_rect(rc, t.s(6.0)), LICENSE_URL));
+        let rc = centred(&mut self.canvas, &format!("\u{00A9} {AUTHOR} {} \u{00B7} {}", year(), crate::i18n::t("about.license")), small, t.dim, &mut y);
+        self.links.push((pad_rect(rc, t.s(3.0)), LICENSE_URL));
+        y += t.s(8.0);
+        let rc = centred(&mut self.canvas, "github.com/mgvs/winstats", body, t.accent, &mut y);
+        self.links.push((pad_rect(rc, t.s(4.0)), REPO_URL));
 
+        // the button along the bottom
+        let (pad, bh) = (t.s(24.0), t.s(32.0));
+        let by = h - pad - bh;
+        let br = t.s(4.0) as f32;
+        self.canvas.fill_round_rect(pad, by, w - pad * 2, bh, br, if light { Color::rgb(0xFF, 0xFF, 0xFF) } else { Color::rgba(255, 255, 255, 20) });
+        self.canvas.stroke_round_rect_r(pad, by, w - pad * 2, bh, br, t.text.alpha(0.15));
+        let label = crate::i18n::t("menu.check_updates");
+        let mut ty = by + (bh - self.canvas.measure_text(&label, body).1) / 2;
+        centred(&mut self.canvas, &label, body, t.text, &mut ty);
+        self.links.push((RECT { left: pad, top: by, right: w - pad, bottom: by + bh }, CHECK));
+        (w, h)
+    }
+
+    pub fn show(&mut self, t: &Theme, light: bool) {
+        let (w, h) = self.draw(t, light);
         // in the corner by the taskbar of the primary monitor, where the popups open: the work
         // area leaves the taskbar out, so its edge that differs from the monitor's is the taskbar
         let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
@@ -151,6 +175,25 @@ impl About {
             let _ = SetForegroundWindow(self.hwnd);
         }
         self.visible = true;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The window as pictures, for a look by eye.
+    #[test]
+    #[ignore]
+    fn about_previews() {
+        let _ = std::fs::create_dir_all("target/previews");
+        crate::i18n::set_language("ru");
+        for light in [true, false] {
+            let mut a = About { hwnd: HWND::default(), canvas: Canvas::new(), visible: false, links: Vec::new() };
+            a.draw(&crate::popup::preview::test_theme(light, 1.0), light);
+            assert_eq!(a.links.len(), 4);
+            a.canvas.save_bmp(std::path::Path::new(&format!("target/previews/about_{}.bmp", if light { "light" } else { "dark" })), Color::rgb(0x80, 0x90, 0xA0)).unwrap();
+        }
     }
 }
 

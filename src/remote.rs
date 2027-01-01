@@ -572,6 +572,7 @@ impl Agent {
             design_mwh: mwh(b.design_wh),
             cycles: b.cycles,
         });
+        d.push_parts(true);
         d.cpu_temp = pick_cpu_temp(&s.temp);
         d.load_avg = s.load.clone();
         d.fans = s.fans.iter().map(|f| Fan { id: f.id.clone(), rpm: f.rpm, duty: f.duty }).collect();

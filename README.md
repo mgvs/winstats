@@ -139,14 +139,17 @@ Controls:
   Labels that do not fit are cut with an ellipsis; hovering one shows the full text.
   Widgets of remote machines (see Remote machines below) open the same popups for that machine.
   Clicking again, Esc or a click anywhere else closes the popup.
-- Right click opens a Stats-style settings menu: a submenu per module (CPU, GPU, RAM, Disk, Network, Battery) with a
-  checkable entry per widget type and a Colour submenu (Accent / By utilisation / Monochrome / palette: System accent,
-  Blue, Green, Red, Orange, Yellow, Purple, Pink, Teal, Cyan, Indigo, White, Black), plus Labels, Accent colour, Font size,
-  Chart width, Bar width (of the CPU core bars, the same for every machine), Top processes (5 / 10 / 15 / 20 rows in the
-  popup lists), Position, Update interval, Theme, Language.
+- Settings window (the gear of a popup, or Settings in the right-click menu) in the look of Windows 11: a page per
+  module with its widgets and colour, a choice of graphs shown as pictures (39 kinds in 10 groups), colours, fill and
+  grid of the graphs, and every row and block of the popup with a checkbox, its place in the order and "shown at once /
+  under More". A live example of the popup at the right follows each change. Other pages hold the theme, the strip,
+  remote machines, language and update interval.
+- Right click opens a menu with a submenu per module (CPU, GPU, RAM, Disk, Network, Battery): a
+  checkable entry per widget type, a Colour submenu (Accent / By utilisation / Monochrome / palette) and
+  "Customize window...".
   Changes apply immediately and are written to the config; the menu stays open after a toggle, so several settings
   can be changed in one visit (a click outside or Esc closes it), and the palette entries show their colour in the
-  check column. Below that: Start with Windows
+  check column. Start with Windows
   (autostart through `HKCU\...\CurrentVersion\Run`), Task Manager, Open config file, Reload config, About winstats
   (version, author, links to the repository and the license), Check for updates, Exit. The update check asks the
   GitHub API for the latest release (once, quietly, 20 s after start, and on demand from the menu); when a newer
@@ -193,7 +196,7 @@ theme = "auto"          # auto | dark | light
 font_scale = 1.0        # widget text size: 0.85 | 1.0 | 1.15 | 1.3
 group_pe_cores = false  # show P-cores first, then E-cores
 split_pe_cores = true   # divider between P and E cores
-chart_width = 34        # width of chart widgets in DIP: 34 | 48 | 64 | 96 (Chart width in the menu)
+chart_width = 34        # width of chart widgets in DIP: 34 | 48 | 64 | 96 (Chart width in the settings)
 bar_width = "small"     # one core bar in the CPU bar chart, the same for every machine: small | medium | large
 mode = "auto"           # auto | embedded | floating (see Supported systems)
 top_processes = 5       # rows in the popup process lists: 5 | 10 | 15 | 20
