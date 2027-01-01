@@ -155,6 +155,8 @@ enum Ctl {
     Swatches(Vec<(Color, Color, bool, Act)>),
     /// two arrows: up / down or left / right; None = the end is reached
     Arrows(bool, Option<Act>, Option<Act>),
+    /// a tick mark, drawn from strokes (no symbol font needed)
+    Tick,
 }
 
 const NAV_DIP: f32 = 224.0;
@@ -359,6 +361,7 @@ impl Pen<'_> {
             }
             Ctl::Swatches(list) => list.len() as i32 * self.s(if list.iter().any(|s| s.0 != s.1) { 44.0 } else { 34.0 }),
             Ctl::Arrows(..) => self.s(60.0),
+            Ctl::Tick => self.s(16.0),
         }
     }
 
@@ -438,6 +441,10 @@ impl Pen<'_> {
                     self.spot(sx, y, sw, sh, act);
                     sx += step;
                 }
+            }
+            Ctl::Tick => {
+                let sz = self.s(16.0);
+                Icon::Check.draw(self.c, x, cy - sz / 2, sz, self.t.dim);
             }
             Ctl::Arrows(vertical, back, on) => {
                 let (bw, h) = (self.s(28.0), self.s(28.0));
@@ -926,7 +933,7 @@ fn remote_side(p: &mut Pen, md: &Model, key: Option<&str>) {
         .iter()
         .map(|k| {
             let there = feeds(&e.has, *k);
-            (None, k.title(), vec![Ctl::Text(if there { "\u{2713}".to_string() } else { t("settings.absent") })])
+            (None, k.title(), vec![if there { Ctl::Tick } else { Ctl::Text(t("settings.absent")) }])
         })
         .collect();
     p.lines(lines);

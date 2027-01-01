@@ -1573,9 +1573,9 @@ impl Ui<'_> {
             if self.over(gx, gy, g, g) {
                 self.c.fill_round_rect(gx, gy, g, g, self.t.s(4.0) as f32, self.t.text.alpha(0.06));
             }
-            let fi = self.font(16.0, crate::canvas::FW_ICON);
-            let (iw, ih) = self.c.measure_text("\u{E713}", fi);
-            self.c.draw_text("\u{E713}", gx + (g - iw) / 2, gy + (g - ih) / 2, fi, self.t.text.alpha(0.85));
+            // drawn from strokes: Windows 7 and 8.1 have no Segoe icon font
+            let sz = self.t.s(16.0);
+            crate::icons::Icon::Gear.draw(self.c, gx + (g - sz) / 2, gy + (g - sz) / 2, sz, self.t.text.alpha(0.85));
             self.hits.push(Hit { x: gx, y: gy, w: g, h: g, action: Action::Settings });
             self.tips_for_rect(gx, gy, g, g, t("settings.customize"));
             edge = gx - self.t.s(4.0);
