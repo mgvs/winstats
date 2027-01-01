@@ -1057,6 +1057,15 @@ impl SettingsWindow {
                 return;
             };
             self.hwnd = hwnd;
+            // the application icon (winresource puts it under id 32512) in the title bar and Alt+Tab
+            unsafe {
+                for (which, dip) in [(ICON_SMALL, 16), (ICON_BIG, 32)] {
+                    let px = s(dip);
+                    if let Ok(icon) = LoadImageW(self.hinstance, PCWSTR(32512 as *const u16), IMAGE_ICON, px, px, LR_DEFAULTCOLOR) {
+                        SendMessageW(hwnd, WM_SETICON, WPARAM(which as usize), LPARAM(icon.0 as isize));
+                    }
+                }
+            }
         }
         self.dress(light);
         unsafe {
@@ -1109,6 +1118,13 @@ impl SettingsWindow {
     pub fn refresh(&mut self) {
         if self.visible {
             self.stale = true;
+            self.invalidate();
+        }
+    }
+
+    /// The window changed size: draw again with what is already built.
+    pub fn resized(&mut self) {
+        if self.visible {
             self.invalidate();
         }
     }
@@ -1176,7 +1192,9 @@ impl SettingsWindow {
         if self.pictures.look != look_key {
             self.pictures = Pictures { look: look_key, made: HashMap::new() };
         }
-        let mut tall = self.page_h.max(h).max(s(400.0));
+        // some slack: a narrower window wraps text and makes the page a little taller, which
+        // would otherwise cost a second pass on nearly every resize step
+        let mut tall = (self.page_h + s(96.0)).max(h).max(s(400.0));
         loop {
             self.body.resize(page.2, tall);
             self.body.clear();
@@ -1665,7 +1683,8 @@ pub unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
         }
         WM_ERASEBKGND => LRESULT(1),
         WM_SIZE => {
-            with_app(|app| app.settings.refresh());
+            // the example does not depend on the window size: only draw again, do not rebuild it
+            with_app(|app| app.settings.resized());
             LRESULT(0)
         }
         WM_DPICHANGED => {

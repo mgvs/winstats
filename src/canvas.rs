@@ -138,6 +138,19 @@ impl Canvas {
     }
 
     pub fn fill_rect(&mut self, x: i32, y: i32, w: i32, h: i32, c: Color) {
+        if c.a == 255 {
+            // opaque: the same pixels blend_px would produce, written row by row
+            let (x0, x1) = (x.max(0), (x + w).min(self.w));
+            if x1 <= x0 {
+                return;
+            }
+            let v = 0xFF00_0000 | (c.r as u32) << 16 | (c.g as u32) << 8 | c.b as u32;
+            for yy in y.max(0)..(y + h).min(self.h) {
+                let row = (yy * self.w) as usize;
+                self.px[row + x0 as usize..row + x1 as usize].fill(v);
+            }
+            return;
+        }
         for yy in y.max(0)..(y + h).min(self.h) {
             for xx in x.max(0)..(x + w).min(self.w) {
                 self.blend_px(xx, yy, c, 1.0);
@@ -438,8 +451,16 @@ impl Canvas {
         let (cx, cy) = (x as f32 + w as f32 / 2.0, (y + dy) as f32 + h as f32 / 2.0);
         let (hx, hy) = (w as f32 / 2.0 - r, h as f32 / 2.0 - r);
         let b = blur.ceil() as i32;
+        // rows where the card covers its whole width (away from the rounded corners, with a
+        // pixel to spare): the shadow is hidden there, so those pixels are skipped
+        let rc = r.ceil() as i32 + 1;
+        let (in_y0, in_y1, in_x0, in_x1) = (y + rc, y + h - rc, x + 1, x + w - 1);
         for yy in (y + dy - b).max(0)..(y + dy + h + b).min(self.h) {
+            let hidden = yy >= in_y0 && yy < in_y1;
             for xx in (x - b).max(0)..(x + w + b).min(self.w) {
+                if hidden && xx >= in_x0 && xx < in_x1 {
+                    continue;
+                }
                 let qx = (xx as f32 + 0.5 - cx).abs() - hx;
                 let qy = (yy as f32 + 0.5 - cy).abs() - hy;
                 let d = (qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r).max(0.0);
@@ -663,22 +684,29 @@ impl Canvas {
 
     /// Composite a rectangle of another canvas onto this one at (dx, dy).
     pub fn blit_rect(&mut self, src: &Canvas, sx: i32, sy: i32, w: i32, h: i32, dx: i32, dy: i32) {
+        // the columns that are inside both canvases, worked out once instead of per pixel
+        let x_lo = 0.max(-sx).max(-dx);
+        let x_hi = w.min(src.w - sx).min(self.w - dx);
+        if x_hi <= x_lo {
+            return;
+        }
         for yy in 0..h {
             let (ssy, ddy) = (sy + yy, dy + yy);
             if ssy < 0 || ssy >= src.h || ddy < 0 || ddy >= self.h {
                 continue;
             }
-            for xx in 0..w {
-                let (ssx, ddx) = (sx + xx, dx + xx);
-                if ssx < 0 || ssx >= src.w || ddx < 0 || ddx >= self.w {
-                    continue;
-                }
-                let s = src.px[(ssy * src.w + ssx) as usize];
+            let (srow, drow) = ((ssy * src.w + sx) as usize, (ddy * self.w + dx) as usize);
+            for xx in x_lo..x_hi {
+                let s = src.px[srow + xx as usize];
                 let sa = (s >> 24) & 0xFF;
                 if sa == 0 {
                     continue;
                 }
-                let idx = (ddy * self.w + ddx) as usize;
+                let idx = drow + xx as usize;
+                if sa == 255 {
+                    self.px[idx] = s;
+                    continue;
+                }
                 let d = self.px[idx];
                 let inv = 255 - sa;
                 let ch = |shift: u32| ((s >> shift) & 0xFF) + ((d >> shift) & 0xFF) * inv / 255;
