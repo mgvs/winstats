@@ -1013,12 +1013,21 @@ struct TextRenderer {
 }
 
 impl TextRenderer {
+    /// The memory DC comes with the first text: a canvas that never draws any (a picture, a
+    /// buffer) costs no GDI object.
     fn new() -> Self {
-        Self { hdc: unsafe { CreateCompatibleDC(None) }, fonts: HashMap::new() }
+        Self { hdc: HDC::default(), fonts: HashMap::new() }
+    }
+
+    fn dc(&mut self) -> HDC {
+        if self.hdc.is_invalid() {
+            self.hdc = unsafe { CreateCompatibleDC(None) };
+        }
+        self.hdc
     }
 
     fn font(&mut self, spec: FontSpec) -> HFONT {
-        let hdc = self.hdc;
+        let hdc = self.dc();
         *self.fonts.entry(spec).or_insert_with(|| unsafe {
             let icons = spec.weight == FW_ICON;
             let face = wide(if icons { icon_face(hdc) } else { ui_face(hdc) });
@@ -1065,9 +1074,10 @@ impl TextRenderer {
         let t: Vec<u16> = text.encode_utf16().collect();
         let mut sz = SIZE::default();
         unsafe {
-            let old = SelectObject(self.hdc, font);
-            let _ = GetTextExtentPoint32W(self.hdc, &t, &mut sz);
-            SelectObject(self.hdc, old);
+            let hdc = self.dc();
+            let old = SelectObject(hdc, font);
+            let _ = GetTextExtentPoint32W(hdc, &t, &mut sz);
+            SelectObject(hdc, old);
         }
         (sz.cx, sz.cy)
     }
@@ -1127,7 +1137,9 @@ impl Drop for TextRenderer {
             for (_, f) in self.fonts.drain() {
                 let _ = DeleteObject(f);
             }
-            let _ = DeleteDC(self.hdc);
+            if !self.hdc.is_invalid() {
+                let _ = DeleteDC(self.hdc);
+            }
         }
     }
 }

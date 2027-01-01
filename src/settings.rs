@@ -1210,6 +1210,8 @@ fn graph_cards(p: &mut Pen, g: &'static popup::Group, parts: &mut Parts) {
     let f = p.font(12.0, FW_NORMAL);
     let th = p.c.measure_text("Ag", f).1;
     let names: Vec<Vec<String>> = g.kinds.iter().map(|k| p.wrap(&t(k.1), pw, f)).collect();
+    // pictures of other widths (the window was resized) are not needed again
+    parts.pictures.made.retain(|(key, _, w), _| *key != g.key || *w == pw);
     for (r, row) in g.kinds.chunks(cols as usize).enumerate() {
         let lines = names.iter().skip(r * cols as usize).take(row.len()).map(|n| n.len()).max().unwrap_or(1) as i32;
         let h = pad * 2 + ph + p.s(6.0) + th * lines;
@@ -1263,6 +1265,10 @@ pub struct SettingsWindow {
     dirty: bool,
     /// the example popup is out of date
     stale: bool,
+    /// only the data changed since the last frame: a module page can keep its drawn body
+    data_only: bool,
+    /// the controls of the page as last drawn, for a frame that keeps the body
+    page_spots: Vec<Spot>,
     spots: Vec<Spot>,
     /// page area and preview area in client coordinates
     page_rect: (i32, i32, i32, i32),
@@ -1303,6 +1309,8 @@ impl SettingsWindow {
             popup: Canvas::new(),
             dirty: true,
             stale: true,
+            data_only: false,
+            page_spots: Vec::new(),
             spots: Vec::new(),
             page_rect: (0, 0, 0, 0),
             side_rect: (0, 0, 0, 0),
@@ -1404,6 +1412,14 @@ impl SettingsWindow {
             }
             self.visible = false;
             self.mouse = None;
+            // a hidden window keeps no frame buffers: they come back with the next frame
+            self.canvas = Canvas::new();
+            self.body = Canvas::new();
+            self.popup = Canvas::new();
+            self.pictures = Pictures::default();
+            self.page_spots.clear();
+            self.stale = true;
+            self.dirty = true;
         }
     }
 
@@ -1446,7 +1462,22 @@ impl SettingsWindow {
         }
     }
 
+    /// New data, nothing else: the example is drawn again, a module page keeps its body.
+    pub fn data_tick(&mut self) {
+        if self.visible {
+            self.stale = true;
+            if !self.dirty {
+                self.data_only = true;
+            }
+            self.dirty = true;
+            unsafe {
+                let _ = InvalidateRect(self.hwnd, None, false);
+            }
+        }
+    }
+
     fn invalidate(&mut self) {
+        self.data_only = false;
         self.dirty = true;
         unsafe {
             let _ = InvalidateRect(self.hwnd, None, false);
@@ -1487,6 +1518,7 @@ impl SettingsWindow {
         self.canvas.fill_rect(0, 0, w, h, sh.window);
 
         // the example first: it tells which items the popup has
+        let items_before = self.items.clone();
         // of the machine the module pages set up
         let target = md.target.as_deref().filter(|k| md.cfg.remotes.contains_key(*k));
         let prefs = md.cfg.popup_prefs_for(target);
@@ -1523,7 +1555,14 @@ impl SettingsWindow {
         // some slack: a narrower window wraps text and makes the page a little taller, which
         // would otherwise cost a second pass on nearly every resize step
         let mut tall = (self.page_h + s(96.0)).max(h).max(s(400.0));
-        loop {
+        // a data tick on a module page whose items did not change: the body drawn last time
+        // still holds (it shows settings, not data), only the example is new
+        let keep = self.data_only && kind.is_some() && self.items == items_before && self.body.w == page.2 && !self.page_spots.is_empty();
+        self.data_only = false;
+        if keep {
+            spots.extend(self.page_spots.iter().cloned());
+        }
+        while !keep {
             self.body.resize(page.2, tall);
             self.body.clear();
             let mouse = self.mouse.filter(|(x, _)| *x >= page.0 && *x < page.0 + page.2 && self.drag.is_none()).map(|(x, y)| (x - page.0, y + self.scroll));
@@ -1557,6 +1596,7 @@ impl SettingsWindow {
                 tall = used;
                 continue;
             }
+            self.page_spots = found.clone();
             spots.extend(found);
             break;
         }
@@ -2385,6 +2425,81 @@ mod tests {
         }
     }
 
+    /// GDI and USER objects and the pagefile-backed memory of this process.
+    fn resources() -> (u32, u32, usize) {
+        use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+        use windows::Win32::System::Threading::{GetCurrentProcess, GetGuiResources, GR_GDIOBJECTS, GR_USEROBJECTS};
+        unsafe {
+            let p = GetCurrentProcess();
+            let mut pmc = PROCESS_MEMORY_COUNTERS { cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };
+            let _ = GetProcessMemoryInfo(p, &mut pmc, pmc.cb);
+            (GetGuiResources(p, GR_GDIOBJECTS), GetGuiResources(p, GR_USEROBJECTS), pmc.PagefileUsage)
+        }
+    }
+
+    /// Every page, for this PC and a remote machine, light and dark, at three sizes and two
+    /// scales, with the mouse over different places, drawn again and again: how long a frame
+    /// takes, and whether GDI objects or memory grow. Run with --release --nocapture.
+    #[test]
+    #[ignore]
+    fn settings_soak() {
+        i18n::set_language("ru");
+        let mut cfg = config();
+        cfg.remotes.insert("node2".into(), config::RemoteCfg { name: "node2".into(), enabled: true, preset: "Servers".into(), ..Default::default() });
+        cfg.remotes.get_mut("rpi5").unwrap().preset = "Servers".into();
+        cfg.widgets.extend(["rpi5/mem".to_string(), "node2/cpu_bars".to_string()]);
+        let sample = preview::sample();
+        let mut pages: Vec<Page> = PAGES.to_vec();
+        pages.push(Page::Copy);
+        let sizes = [(1240.0, 860.0), (900.0, 640.0), (1700.0, 1100.0)];
+        let mut win = SettingsWindow::new(HINSTANCE::default());
+        win.machine = Some("rpi5".into());
+        let mut stats: HashMap<String, (f64, f64, u32)> = HashMap::new();
+        let mut pass = |win: &mut SettingsWindow, record: bool, round: u32| {
+            for light in [true, false] {
+                for target in [None, Some("rpi5")] {
+                    for page in &pages {
+                        win.set_target(target.map(Into::into));
+                        win.copy = CopyState { mods: vec![Kind::Cpu], to: vec![Some("node2".into())], link: true, name: "Servers".into(), back: Some(Page::Module(Kind::Cpu)) };
+                        win.go(*page);
+                        for (si, (w, h)) in sizes.iter().enumerate() {
+                            let scale = if (si as u32 + round) % 2 == 0 { 1.0 } else { 1.5 };
+                            win.mouse = Some((((round * 97 + si as u32 * 331) % 1200) as i32, ((round * 53 + si as u32 * 211) % 800) as i32));
+                            let t0 = std::time::Instant::now();
+                            draw(win, &cfg, &sample, light, scale, *w, *h);
+                            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                            if record {
+                                let e = stats.entry(format!("{page:?} {}", if target.is_some() { "remote" } else { "local" })).or_insert((0.0, 0.0, 0));
+                                e.0 += ms;
+                                e.1 = e.1.max(ms);
+                                e.2 += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        pass(&mut win, false, 0);
+        let start = resources();
+        let rounds = std::env::var("SOAK_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(20u32);
+        let mut trace = Vec::new();
+        for r in 1..=rounds {
+            pass(&mut win, true, r);
+            trace.push(resources());
+        }
+        let end = resources();
+        let mut rows: Vec<_> = stats.into_iter().collect();
+        rows.sort_by(|a, b| (b.1 .0 / b.1 .2 as f64).total_cmp(&(a.1 .0 / a.1 .2 as f64)));
+        println!("{:<28} {:>8} {:>8} {:>6}", "page", "avg ms", "max ms", "n");
+        for (k, (sum, max, n)) in &rows {
+            println!("{k:<28} {:>8.1} {:>8.1} {n:>6}", sum / *n as f64, max);
+        }
+        println!("GDI {} -> {}, USER {} -> {}, pagefile {:.1} MB -> {:.1} MB", start.0, end.0, start.1, end.1, start.2 as f64 / 1048576.0, end.2 as f64 / 1048576.0);
+        println!("per round (GDI, USER, MB): {:?}", trace.iter().map(|t| (t.0, t.1, (t.2 as f64 / 1048576.0 * 10.0).round() / 10.0)).collect::<Vec<_>>());
+        assert!(end.0 <= start.0 + 8, "GDI objects grew: {} -> {}", start.0, end.0);
+        assert!(end.1 <= start.1 + 4, "USER objects grew: {} -> {}", start.1, end.1);
+    }
+
     /// The pages of remote machines: one unfolded in a preset, its CPU page, the copy page.
     #[test]
     #[ignore]
@@ -2479,6 +2594,12 @@ impl App {
                 }
                 let f = machine_feeds(self, to.as_deref(), *kind);
                 self.cfg.set_module_settings(to.as_deref(), &m, f);
+            }
+        }
+        // copied once into a machine of a preset: the rest of that preset follows it
+        if !c.link {
+            for to in c.to.iter().flatten() {
+                self.sync_preset(to);
             }
         }
         if c.link && !c.name.is_empty() {

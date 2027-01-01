@@ -736,7 +736,8 @@ impl App {
         }
         // what is looked at now: the open popup's module, or the one the settings window shows
         let popup = self.popup.kind.filter(|_| self.popup.visible && self.popup.source.is_none());
-        let page = self.settings.kind();
+        // a module page of the settings window counts for this PC only when it sets up this PC
+        let page = self.settings.kind().filter(|_| self.settings.target.is_none());
         let seen = |k: Kind| popup == Some(k) || page == Some(k);
         let share_details = self.share.as_ref().map_or(false, |s| s.details_wanted());
         // a master looking at this machine gets the GPU sensors and per-process use too
@@ -820,11 +821,17 @@ impl App {
                 self.remotes.request_details(&key, self.cfg.process_rows());
             }
         }
+        // the settings window shows a remote machine's popup as an example: its details too
+        if let (Some(_), Some(key)) = (self.settings.kind(), self.settings.target.clone()) {
+            if self.popup.source.as_deref() != Some(key.as_str()) || !self.popup.visible {
+                self.remotes.request_details(&key, self.cfg.process_rows());
+            }
+        }
         if !self.fullscreen_hidden {
             self.render();
         }
         self.render_charts();
-        self.settings.refresh();
+        self.settings.data_tick();
         // the whole tick runs on the UI thread: anything slow here is a visible stall
         let ms = started.elapsed().as_millis();
         if ms > 250 {
@@ -2860,8 +2867,21 @@ impl App {
                 return;
             }
             popup::Action::MemBar(bar) => {
-                self.cfg.mem_breakdown_bar = *bar;
-                self.cfg.charts.insert("mem".into(), if *bar { "bar" } else { "pie" }.into());
+                let kind = if *bar { "bar" } else { "pie" };
+                match self.popup.source.clone().filter(|k| self.cfg.remotes.contains_key(k)) {
+                    // a remote machine's popup: its own graphs, and its preset's
+                    Some(key) => {
+                        self.cfg.own_popup_prefs(&key);
+                        if let Some(c) = self.cfg.remotes.get_mut(&key).and_then(|r| r.charts.as_mut()) {
+                            c.insert("mem".into(), kind.into());
+                        }
+                        self.sync_preset(&key);
+                    }
+                    None => {
+                        self.cfg.mem_breakdown_bar = *bar;
+                        self.cfg.charts.insert("mem".into(), kind.into());
+                    }
+                }
                 self.cfg.save();
                 self.apply_prefs();
                 // the bar is lower than the pie: size the window to it again
@@ -2903,16 +2923,18 @@ impl App {
                 // machine the popup shows
                 if let Some((rows, _)) = self.popup_row_prefs() {
                     toggle(rows, key.clone());
-                    self.cfg.save();
                 }
+                self.sync_popup_source();
+                self.cfg.save();
                 self.render_popup(false);
                 return;
             }
             popup::Action::MoveRows(order) => {
                 if let Some((_, o)) = self.popup_row_prefs() {
                     *o = order.clone();
-                    self.cfg.save();
                 }
+                self.sync_popup_source();
+                self.cfg.save();
                 self.render_popup(false);
                 return;
             }
@@ -3058,6 +3080,13 @@ impl App {
             });
         }
         out
+    }
+
+    /// A change made in a remote machine's popup goes to the machines of its preset.
+    fn sync_popup_source(&mut self) {
+        if let Some(key) = self.popup.source.clone() {
+            self.sync_preset(&key);
+        }
     }
 
     /// The machines of `key`'s preset get its module settings, each as far as it can show them.

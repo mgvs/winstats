@@ -390,6 +390,8 @@ impl Config {
             }
         };
         let pick = |list: &Vec<String>| list.iter().filter(|r| r.starts_with(&prefix)).cloned().collect();
+        // "accent" is what no entry means too
+        let color = color.filter(|c| c != "accent");
         Some(ModuleSettings { kind, widgets, color, battery_view, split_pe, group_pe, charts, look, hidden, rows: pick(rows), order: pick(order) })
     }
 
@@ -577,6 +579,95 @@ mod tests {
         assert!(!cfg.widgets.contains(&"c/net".into()));
         // b follows no preset and stays as it was
         assert!(cfg.widgets.contains(&"b/cpu_line".into()) && cfg.remotes["b"].split_pe);
+    }
+
+    /// Thousands of random copies, links, unlinks and widget changes: the widget list keeps no
+    /// duplicates or orphans, and the machines of a preset always match after a sync.
+    #[test]
+    fn random_copies_and_presets_keep_the_config_sound() {
+        let mut cfg = two_servers();
+        cfg.remotes.insert("d".into(), RemoteCfg { name: "d".into(), enabled: true, ..Default::default() });
+        let machines: [Option<&str>; 5] = [None, Some("a"), Some("b"), Some("c"), Some("d")];
+        let mut seed: u64 = 0x2545_F491_4F6C_DD1D;
+        let mut next = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        let feeds = |m: &str, k: Kind| !(m == "d" && k == Kind::Gpu) && k != Kind::Npu;
+        for step in 0..5000 {
+            let kind = crate::widgets::MODULES[next(crate::widgets::MODULES.len())];
+            match next(6) {
+                0 => {
+                    let (from, to) = (machines[next(5)], machines[next(5)]);
+                    if let Some(m) = cfg.module_settings(from, kind) {
+                        let f = to.map_or(true, |t| feeds(t, kind));
+                        cfg.set_module_settings(to, &m, f);
+                        // as the copy page does: the target's preset follows it
+                        if let Some(t) = to {
+                            cfg.sync_preset(t, &feeds);
+                        }
+                    }
+                }
+                1 => {
+                    let k = ["a", "b", "c", "d"][next(4)];
+                    let p = ["", "P1", "P2"][next(3)];
+                    cfg.remotes.get_mut(k).unwrap().preset = p.into();
+                    cfg.sync_preset(k, &feeds);
+                }
+                2 => {
+                    let m = machines[next(5)];
+                    let names: Vec<&str> = crate::widgets::CATALOG.iter().filter(|(k, ..)| *k == kind).map(|(_, n, _)| *n).collect();
+                    let n = names[next(names.len())];
+                    let full = m.map_or(n.to_string(), |k| format!("{k}/{n}"));
+                    crate::widgets::toggle_widget(&mut cfg.widgets, &full);
+                    if let Some(k) = m {
+                        cfg.sync_preset(k, &feeds);
+                    }
+                }
+                3 => {
+                    let k = ["a", "b", "c", "d"][next(4)];
+                    cfg.own_popup_prefs(k);
+                    let rc = cfg.remotes.get_mut(k).unwrap();
+                    rc.charts.as_mut().unwrap().insert("load".into(), ["columns", "ring", "split"][next(3)].into());
+                    rc.popup_rows.push(format!("{}.idle", kind.key()));
+                    rc.popup_rows.dedup();
+                    cfg.sync_preset(k, &feeds);
+                }
+                4 => {
+                    let k = ["a", "b", "c", "d"][next(4)];
+                    let rc = cfg.remotes.get_mut(k).unwrap();
+                    rc.split_pe = !rc.split_pe;
+                    cfg.sync_preset(k, &feeds);
+                }
+                _ => {
+                    let k = ["a", "b", "c", "d"][next(4)];
+                    cfg.remotes.get_mut(k).unwrap().colors.insert(kind.key().into(), ["mono", "accent", "utilization"][next(3)].into());
+                    cfg.sync_preset(k, &feeds);
+                }
+            }
+            // no duplicates, no widget of a machine that is not there
+            let mut seen = std::collections::HashSet::new();
+            for w in &cfg.widgets {
+                assert!(seen.insert(w.clone()), "step {step}: duplicate {w}");
+                let (src, _) = crate::widgets::split_name(w);
+                assert!(src.is_empty() || cfg.remotes.contains_key(src), "step {step}: orphan {w}");
+            }
+            let keys: Vec<String> = cfg.remotes.keys().cloned().collect();
+            let before = cfg.widgets.clone();
+            crate::widgets::normalize(&mut cfg.widgets, &keys);
+            assert_eq!(before, cfg.widgets, "step {step}: normalize dropped widgets");
+            // every preset: its machines agree on every module they can show
+            for k in &keys {
+                for mate in cfg.preset_mates(k) {
+                    for kind in crate::widgets::MODULES.iter().filter(|kd| feeds(k, **kd) && feeds(&mate, **kd)) {
+                        let (x, y) = (cfg.module_settings(Some(k), *kind).unwrap(), cfg.module_settings(Some(&mate), *kind).unwrap());
+                        assert_eq!(x, y, "step {step}: {k} and {mate} differ in {kind:?}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
