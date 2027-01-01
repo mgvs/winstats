@@ -430,6 +430,11 @@ cpu = "green"
   Workarounds: `position = "left"` (the area left of a centred list is usually free) or `mode = "floating"`.
 - No temperatures or fan speeds: reading them needs a kernel driver, which winstats does not ship.
 
+## Privacy
+
+No telemetry and no accounts: settings, tokens and history stay on your machines. What is stored, what goes between
+machines and which public services are contacted is in the [privacy policy](PRIVACY.md).
+
 ## Author and license
 
 Oleksandr Zhabotynskyi <alexlp@mgvs.org>. MIT. The look follows [Stats](https://github.com/exelban/stats) (MIT);
