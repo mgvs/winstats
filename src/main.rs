@@ -158,6 +158,16 @@ fn remote_keys(cfg: &Config) -> Vec<String> {
     cfg.remotes.keys().cloned().collect()
 }
 
+/// Whether a remote machine whose agent reports the modules `has` can show `kind` at all.
+fn feeds(has: &[String], kind: Kind) -> bool {
+    match kind {
+        Kind::Gpu => has.iter().any(|h| h == "gpu"),
+        Kind::Npu => false,
+        Kind::Battery => has.iter().any(|h| h == "battery"),
+        _ => true,
+    }
+}
+
 /// Theme for a remote machine's widgets: its own colour modes and its label.
 fn remote_theme(cfg: &Config, base: &Theme, key: &str) -> Theme {
     let mut t = base.clone();
@@ -688,6 +698,8 @@ impl App {
         let (rows, order) = self.popup_row_prefs().map(|(r, o)| (r.iter().cloned().collect(), o.clone())).unwrap_or_default();
         self.popup.rows_flipped = rows;
         self.popup.row_order = order;
+        // each machine draws its popups its own way
+        self.popup.prefs = self.cfg.popup_prefs_for(self.popup.source.as_deref());
         match self.popup.source.clone() {
             None => self.popup.render(&theme, light, &self.metrics, first),
             Some(key) => {
@@ -3048,6 +3060,17 @@ impl App {
         out
     }
 
+    /// The machines of `key`'s preset get its module settings, each as far as it can show them.
+    fn sync_preset(&mut self, key: &str) {
+        let has: std::collections::HashMap<String, Vec<String>> = self.remote_entries().into_iter().filter_map(|e| e.key.map(|k| (k, e.has))).collect();
+        self.cfg.sync_preset(key, &|m, k| has.get(m).map_or(true, |h| feeds(h, k)));
+        for mate in self.cfg.preset_mates(key) {
+            if let Some(on) = self.cfg.remotes.get(&mate).map(|r| r.group_pe) {
+                self.remotes.set_group_pe(&mate, on);
+            }
+        }
+    }
+
     /// A command from an agent's block of the Remote submenu.
     fn apply_remote(&mut self, entry: usize, item: usize) {
         let Some(e) = self.menu_remote.get(entry).cloned() else { return };
@@ -3125,6 +3148,14 @@ impl App {
                 }
             }
             _ => return,
+        }
+        // a module setting of a machine in a preset goes to the other machines of the preset
+        let module_item = matches!(item, RM_SPLIT_PE | RM_GROUP_PE)
+            || (RM_WIDGET..RM_WIDGET + widgets::CATALOG.len()).contains(&item)
+            || (RM_COLOR..RM_COLOR + widgets::MODULES.len() * RM_COLOR_STRIDE).contains(&item)
+            || (RM_BATTERY_VIEW..RM_BATTERY_VIEW + widgets::BatteryView::ALL.len()).contains(&item);
+        if let (Some(key), true) = (e.key.as_deref(), module_item) {
+            self.sync_preset(key);
         }
         let keys = remote_keys(&self.cfg);
         widgets::normalize(&mut self.cfg.widgets, &keys);

@@ -10,7 +10,8 @@ use crate::metrics::MetricsData;
 use crate::icons::Icon;
 use crate::popup::preview::{self, More, Stage};
 use crate::popup::{arrange, merge_order, Item, Prefs, GROUPS, PAIRS};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use crate::config::PopupLook;
 use windows::Win32::Graphics::Gdi::{ClientToScreen, InvalidateRect, MonitorFromPoint};
 use windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState;
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
@@ -25,6 +26,8 @@ pub enum Page {
     Module(Kind),
     Remotes,
     About,
+    /// settings of one machine copied to others
+    Copy,
 }
 
 /// What a click does.
@@ -57,6 +60,21 @@ pub enum Act {
     /// a fold of the example popup
     More(String),
     Url(&'static str),
+    /// the machine the module pages set up: None = this PC, else a remote machine's key
+    Target(Option<String>),
+    /// all settings of a remote machine: it becomes the target, its first module page opens
+    Setup(String),
+    /// the page that copies the target's settings to other machines
+    CopyOpen,
+    CopyMod(Kind),
+    CopyTo(Option<String>),
+    CopyLink(bool),
+    CopyName,
+    CopyRun,
+    /// a remote machine follows a preset ("" = settings of its own)
+    Preset(String, String),
+    /// a remote machine starts a preset of its own, named in a dialog
+    PresetNew(String),
 }
 
 /// An entry of a dropdown.
@@ -88,6 +106,21 @@ pub struct Model<'a> {
     pub strip_light: bool,
     /// the strip as it is on the taskbar now
     pub strip: Option<&'a Canvas>,
+    /// where each machine's widgets are on the strip: machine (None = this PC), from, to
+    pub parts: Vec<(Option<String>, i32, i32)>,
+    /// the machine the module pages set up (None = this PC) and its latest data
+    pub target: Option<String>,
+    pub target_data: Option<&'a MetricsData>,
+}
+
+/// The copy page: from the target to the machines ticked.
+#[derive(Clone, Debug, Default)]
+struct CopyState {
+    mods: Vec<Kind>,
+    to: Vec<Option<String>>,
+    link: bool,
+    name: String,
+    back: Option<Page>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -248,6 +281,16 @@ impl Pen<'_> {
             free -= w + self.s(16.0);
         }
         self.c.draw_text_clipped(text, self.x0, self.y, free, f, self.t.text);
+        self.y += h + self.s(8.0);
+    }
+
+    /// A page title with buttons at the right.
+    fn title_ex(&mut self, text: &str, buttons: Vec<Ctl>) {
+        let f = self.font(28.0, FW_SEMIBOLD);
+        self.begin("title");
+        let h = self.c.measure_text(text, f).1;
+        let w = self.controls(self.x0 + self.w, self.y + h / 2, buttons);
+        self.c.draw_text_clipped(text, self.x0, self.y, self.w - w - self.s(16.0), f, self.t.text);
         self.y += h + self.s(8.0);
     }
 
@@ -488,6 +531,42 @@ impl Pen<'_> {
         self.y += h + self.s(4.0);
     }
 
+    /// The head of a machine's card on the Remote page: a dot, the name, a line under it, a
+    /// chevron and controls; a click elsewhere on it unfolds the machine. The card itself is
+    /// drawn by the caller once the unfolded part is there. Returns the top of the card.
+    fn machine_head(&mut self, name: &str, desc: &str, dot: Color, open: bool, act: Act, controls: Vec<Ctl>) -> i32 {
+        self.begin(name);
+        let (f, fd) = (self.font(14.0, FW_NORMAL), self.font(12.0, FW_NORMAL));
+        let pad = self.s(16.0);
+        let cw: i32 = controls.iter().map(|c| self.width(c)).sum::<i32>() + self.s(8.0) * (controls.len() as i32 - 1).max(0);
+        let left = self.s(26.0);
+        let chevron = self.s(24.0);
+        let tw = (self.w - pad * 2 - left - cw - chevron - self.s(16.0)).max(self.s(60.0));
+        let (nh, dh) = (self.c.measure_text("Ag", f).1, self.c.measure_text("Ag", fd).1);
+        let descs = if desc.is_empty() { Vec::new() } else { self.wrap(desc, tw, fd) };
+        let text_h = nh + dh * descs.len() as i32;
+        let h = (text_h + self.s(20.0)).max(self.s(ROW_DIP));
+        let y0 = self.y;
+        if self.over(self.x0, y0, self.w, h) {
+            self.c.fill_round_rect(self.x0, y0, self.w, h, self.s(4.0) as f32, self.sh.hover);
+        }
+        self.spot(self.x0, y0, self.w, h, act);
+        let x = self.x0 + pad + left;
+        self.c.fill_circle((self.x0 + pad + self.s(5.0)) as f32, (y0 + h / 2) as f32, self.s(5.0) as f32, dot);
+        let mut y = y0 + (h - text_h) / 2;
+        self.c.draw_text_clipped(name, x, y, tw, f, self.t.text);
+        y += nh;
+        for l in descs {
+            self.c.draw_text_clipped(&l, x, y, tw, fd, self.t.dim);
+            y += dh;
+        }
+        let right = self.x0 + self.w - pad;
+        self.controls(right, y0 + h / 2, controls);
+        self.arrow(right - cw - self.s(16.0), y0 + h / 2, if open { 0 } else { 2 }, self.t.dim);
+        self.y = y0 + h;
+        y0
+    }
+
     /// Lines of one card: a checkbox (or none), the name and controls.
     fn lines(&mut self, list: Vec<(Option<(bool, Act)>, String, Vec<Ctl>)>) {
         let y0 = self.y;
@@ -693,6 +772,7 @@ fn remotes(p: &mut Pen, md: &Model, machine: Option<&str>) {
     if md.remotes.is_empty() {
         p.row(&t(if cfg.discovery { "menu.no_agents" } else { "menu.discovery_off" }), "", vec![]);
     }
+    let presets = cfg.presets();
     for e in &md.remotes {
         let mut parts: Vec<String> = Vec::new();
         if !e.os.is_empty() {
@@ -705,57 +785,214 @@ fn remotes(p: &mut Pen, md: &Model, machine: Option<&str>) {
         if !e.state.is_empty() {
             parts.push(e.state.clone());
         }
+        let desc = parts.join(" \u{00B7} ");
         let dot = if e.online { Color::rgb(0x2E, 0xB8, 0x4F) } else { Color::rgb(0x9A, 0xA0, 0xA6) };
-        let (act, ctl) = match &e.key {
-            Some(key) => (Some(Act::Machine(key.clone())), Ctl::Switch(e.enabled, Act::Remote(key.clone(), RM_CONNECT))),
-            None => (None, Ctl::Button(t("menu.connect"), Act::Remote(e.id.clone(), RM_CONNECT))),
+        let Some(key) = e.key.as_deref() else {
+            // only heard on the network: connect it first
+            p.row_ex(&e.name, &desc, Some(dot), None, vec![Ctl::Button(t("menu.connect"), Act::Remote(e.id.clone(), RM_CONNECT))]);
+            continue;
         };
-        p.row_ex(&e.name, &parts.join(" \u{00B7} "), Some(dot), act, vec![ctl]);
+        let rc = cfg.remotes.get(key).cloned().unwrap_or_default();
+        let open = machine == Some(key);
+        let mut popts = vec![opt(t("settings.own_settings"), rc.preset.is_empty(), Act::Preset(key.into(), String::new()))];
+        popts.extend(presets.iter().map(|n| opt(n.clone(), rc.preset == *n, Act::Preset(key.into(), n.clone()))));
+        popts.push(opt(t("settings.new_preset"), false, Act::PresetNew(key.into())));
+        let ptext = if rc.preset.is_empty() { t("settings.own_settings") } else { rc.preset.clone() };
+        let ctls = vec![Ctl::Drop(ptext, popts), Ctl::Switch(e.enabled, Act::Remote(key.into(), RM_CONNECT))];
+        let y0 = p.machine_head(&e.name, &desc, dot, open, Act::Machine(key.into()), ctls);
+        if open {
+            machine_body(p, md, key, e);
+        }
+        let y1 = p.y;
+        p.card(p.x0, y0, p.w, y1 - y0);
+        p.y += p.s(4.0);
     }
-    let Some((e, key)) = md.remotes.iter().find_map(|e| e.key.as_deref().filter(|k| machine.map_or(true, |m| m == *k)).map(|k| (e, k))) else { return };
+}
+
+/// The unfolded part of a machine on the Remote page: its widgets by module, its preset,
+/// its label and the rest.
+fn machine_body(p: &mut Pen, md: &Model, key: &str, e: &RemoteEntry) {
+    let cfg = md.cfg;
     let rc = cfg.remotes.get(key).cloned().unwrap_or_default();
     let cmd = |item: usize| Act::Remote(key.to_string(), item);
-    p.head(&tf("settings.on_strip", &[("name", &e.name)]));
-    for (mi, kind) in widgets::MODULES.iter().enumerate() {
-        let feed = match kind {
-            Kind::Gpu => e.has.iter().any(|h| h == "gpu"),
-            Kind::Npu => false,
-            Kind::Battery => e.has.iter().any(|h| h == "battery"),
-            _ => true,
-        };
-        if !feed {
-            continue;
+    let pad = p.s(16.0);
+    let x = p.x0 + pad + p.s(26.0);
+    let w = p.x0 + p.w - pad - x;
+    let (f, fs, fb) = (p.font(13.0, FW_NORMAL), p.font(12.0, FW_NORMAL), p.font(13.0, FW_SEMIBOLD));
+    p.c.fill_rect(p.x0 + pad, p.y, p.w - pad * 2, 1, p.sh.line);
+    p.y += p.s(10.0);
+    if !rc.preset.is_empty() {
+        p.begin(&format!("{key} preset"));
+        let mates: Vec<String> = cfg.preset_mates(key).iter().map(|m| md.remotes.iter().find(|e| e.key.as_deref() == Some(m.as_str())).map(|e| e.name.clone()).unwrap_or(m.clone())).collect();
+        let text = format!(
+            "{}. {}",
+            tf("settings.preset_banner", &[("name", &rc.preset)]),
+            if mates.is_empty() { t("settings.preset_alone") } else { tf("settings.preset_mates", &[("list", &mates.join(", "))]) }
+        );
+        let lh = p.s(34.0);
+        let bw = p.controls(x + w, p.y + lh / 2, vec![Ctl::Button(t("settings.unlink"), Act::Preset(key.to_string(), String::new()))]);
+        let lines = p.wrap(&text, w - bw - p.s(12.0), f);
+        let th = p.c.measure_text("Ag", f).1;
+        let mut ty = p.y + (lh - th * lines.len() as i32).max(0) / 2;
+        for l in &lines {
+            p.c.draw_text_clipped(l, x, ty, w - bw - p.s(12.0), f, p.t.text);
+            ty += th;
         }
-        let on = |name: &str| cfg.widgets.iter().any(|w| *w == format!("{key}/{name}"));
-        let list = widgets::CATALOG.iter().enumerate().filter(|(_, (k, ..))| k == kind).map(|(i, (_, name, title))| opt(t(title), on(name), cmd(RM_WIDGET + i))).collect();
-        let mut ctls = vec![];
-        if *kind == Kind::Battery {
-            let now = widgets::BatteryView::parse(&rc.battery_view);
-            ctls.push(drop(widgets::BatteryView::ALL.iter().enumerate().map(|(i, (v, _, title))| opt(t(title), *v == now, cmd(RM_BATTERY_VIEW + i))).collect()));
-        } else {
-            let current = rc.colors.get(kind.key()).map(String::as_str).unwrap_or("accent");
-            ctls.push(drop(color_opts(cfg, current, |i| cmd(RM_COLOR + mi * RM_COLOR_STRIDE + i))));
+        p.y += lh.max(th * lines.len() as i32) + p.s(8.0);
+    }
+    p.c.draw_text_clipped(&t("settings.remote_widgets"), x, p.y, w, fs, p.t.dim);
+    p.y += p.c.measure_text("Ag", fs).1 + p.s(8.0);
+    // the modules the agent sends, in columns of ticks
+    let kinds: Vec<Kind> = widgets::MODULES.iter().copied().filter(|k| feeds(&e.has, *k)).collect();
+    // columns wide enough for "Bars per core"
+    let cols = (w / p.s(150.0)).clamp(2, 4).min(kinds.len().max(1) as i32);
+    let gap = p.s(14.0);
+    let cw = (w - gap * (cols - 1)) / cols;
+    let ih = p.s(28.0);
+    let th = p.c.measure_text("Ag", fb).1;
+    for row in kinds.chunks(cols as usize) {
+        let top = p.y;
+        let mut bottom = top;
+        for (ci, kind) in row.iter().enumerate() {
+            let cx = x + ci as i32 * (cw + gap);
+            p.begin(&format!("{key} {}", kind.key()));
+            p.c.draw_text_clipped(&kind.title(), cx, top, cw, fb, p.t.text);
+            let mut y = top + th + p.s(6.0);
+            for (i, (_, name, title)) in widgets::CATALOG.iter().enumerate().filter(|(_, (k, ..))| k == kind) {
+                let on = cfg.widgets.iter().any(|w| *w == format!("{key}/{name}"));
+                let cy = y + ih / 2;
+                p.checkbox(cx, cy, on, cmd(RM_WIDGET + i));
+                let tx = cx + p.s(26.0);
+                let lh = p.c.measure_text("Ag", f).1;
+                p.c.draw_text_clipped(&t(title), tx, cy - lh / 2, cw - p.s(26.0), f, if on { p.t.text } else { p.t.dim });
+                y += ih;
+            }
+            bottom = bottom.max(y);
         }
-        ctls.push(drop(list));
-        p.row(&kind.title(), "", ctls);
-        if md.vertical {
-            for (i, (_, name, title)) in widgets::CATALOG.iter().enumerate().filter(|(_, (k, n, _))| k == kind && widgets::is_chart(n) && on(n)) {
-                let full = format!("{key}/{name}");
-                p.row(&format!("{}: {}", t("menu.stretch_chart"), t(title)), "", vec![Ctl::Switch(cfg.stretched.contains(&full), cmd(RM_STRETCH + i))]);
+        p.y = bottom + p.s(8.0);
+    }
+    // label, token, order, all settings, forget
+    p.c.fill_rect(p.x0 + pad, p.y, p.w - pad * 2, 1, p.sh.line);
+    p.begin(&format!("{key} footer"));
+    let lh = p.s(48.0);
+    let cy = p.y + lh / 2;
+    let label = if rc.label.is_empty() { default_label(&e.name) } else { rc.label.clone() };
+    let ctls = vec![
+        Ctl::Button(t("settings.all_settings"), Act::Setup(key.to_string())),
+        Ctl::Button(t("settings.edit"), cmd(RM_EDIT_LABEL)),
+        Ctl::Switch(rc.labels, cmd(RM_LABELS)),
+        Ctl::Button(t("menu.edit_token").trim_end_matches('\u{2026}').to_string() + "\u{2026}", cmd(RM_EDIT_TOKEN)),
+        Ctl::Arrows(false, Some(cmd(RM_LEFT)), Some(cmd(RM_RIGHT))),
+        Ctl::Button(t("menu.forget"), cmd(RM_FORGET)),
+    ];
+    let cwid = p.controls(x + w, cy, ctls);
+    let tw = w - cwid - p.s(12.0);
+    if tw > p.s(40.0) {
+        let lh2 = p.c.measure_text("Ag", f).1;
+        p.c.draw_text_clipped(&tf("settings.label_is", &[("label", &label)]), x, cy - lh2 / 2, tw, f, p.t.text);
+    }
+    p.y += lh;
+}
+
+/// Beside the Remote page: how the machine looks on the strip now and what its agent sends.
+fn remote_side(p: &mut Pen, md: &Model, key: Option<&str>) {
+    let Some(e) = key.and_then(|k| md.remotes.iter().find(|e| e.key.as_deref() == Some(k))) else { return };
+    p.head(&t("settings.on_strip_now"));
+    let span = md.parts.iter().filter(|(src, ..)| src.as_deref() == key).fold(None, |acc: Option<(i32, i32)>, (_, a, b)| Some(acc.map_or((*a, *b), |(x, y)| (x.min(*a), y.max(*b)))));
+    match (md.strip.filter(|s| s.w > 1 && !md.vertical), span) {
+        (Some(strip), Some((a, b))) => {
+            let h = strip.h.max(p.s(40.0)) + p.s(8.0);
+            let r = p.s(4.0) as f32;
+            let bg = if md.strip_light { Color::rgb(0xE8, 0xEE, 0xF6) } else { Color::rgb(0x20, 0x22, 0x26) };
+            p.c.fill_round_rect(p.x0, p.y, p.w, h, r, bg);
+            p.c.stroke_round_rect_r(p.x0, p.y, p.w, h, r, p.sh.line);
+            let pad = p.s(8.0);
+            let w = (b - a + pad).min(p.w - pad * 2).min(strip.w - (a - pad / 2).max(0));
+            p.c.blit_rect(strip, (a - pad / 2).max(0), 0, w, strip.h, p.x0 + pad, p.y + (h - strip.h) / 2);
+            p.y += h;
+        }
+        _ => {
+            let (x, w, f, dim) = (p.x0, p.w, p.font(13.0, FW_NORMAL), p.t.dim);
+            p.paragraph(&t("settings.not_on_strip"), x, w, f, dim);
+        }
+    }
+    p.head(&tf("settings.gives", &[("name", &e.name)]));
+    if !e.os.is_empty() {
+        let (x, w, f, dim) = (p.x0, p.w, p.font(12.0, FW_NORMAL), p.t.dim);
+        p.paragraph(&format!("{} {}", e.os, e.arch).trim().to_string(), x, w, f, dim);
+        p.y += p.s(4.0);
+    }
+    let lines = widgets::MODULES
+        .iter()
+        .map(|k| {
+            let there = feeds(&e.has, *k);
+            (None, k.title(), vec![Ctl::Text(if there { "\u{2713}".to_string() } else { t("settings.absent") })])
+        })
+        .collect();
+    p.lines(lines);
+}
+
+/// The target's settings copied to other machines, once or linked by a preset.
+fn copy_page(p: &mut Pen, md: &Model, c: &CopyState) {
+    let cfg = md.cfg;
+    let from = md.target.as_deref().filter(|k| cfg.remotes.contains_key(*k));
+    let name_of = |m: Option<&str>| match m {
+        None => t("settings.this_pc"),
+        Some(k) => md.remotes.iter().find(|e| e.key.as_deref() == Some(k)).map(|e| e.name.clone()).unwrap_or(k.to_string()),
+    };
+    let has = |m: Option<&str>, k: Kind| match m {
+        None => widgets::MODULES.iter().position(|x| *x == k).map_or(true, |i| md.available[i]),
+        Some(key) => md.remotes.iter().find(|e| e.key.as_deref() == Some(key)).map_or(true, |e| feeds(&e.has, k)),
+    };
+    p.title(&t("settings.copy_title"), None);
+    let (x, w, f, dim) = (p.x0, p.w, p.font(14.0, FW_NORMAL), p.t.dim);
+    p.paragraph(&tf("settings.copy_from", &[("name", &name_of(from))]), x, w, f, dim);
+
+    p.head(&t("settings.copy_what"));
+    let mut lines = Vec::new();
+    for k in widgets::MODULES.iter().filter(|k| has(from, **k)) {
+        let names = cfg.module_settings(from, *k).map(|m| {
+            m.widgets.iter().filter_map(|n| widgets::CATALOG.iter().find(|(_, c, _)| c == n).map(|(_, _, title)| t(title))).collect::<Vec<_>>().join(", ")
+        });
+        let desc = names.filter(|n| !n.is_empty()).unwrap_or_else(|| t("settings.not_shown"));
+        lines.push((Some((c.mods.contains(k), Act::CopyMod(*k))), format!("{} \u{00B7} {desc}", k.title()), vec![]));
+    }
+    p.lines(lines);
+
+    p.head(&t("settings.copy_to"));
+    let mut lines = Vec::new();
+    let mut all: Vec<Option<String>> = vec![None];
+    all.extend(md.remotes.iter().filter_map(|e| e.key.clone()).map(Some));
+    for m in all.into_iter().filter(|m| m.as_deref() != from) {
+        let mut label = name_of(m.as_deref());
+        if let Some(rc) = m.as_deref().and_then(|k| cfg.remotes.get(k)) {
+            if !rc.preset.is_empty() {
+                label = format!("{label} \u{00B7} {}", rc.preset);
             }
         }
+        lines.push((Some((c.to.contains(&m), Act::CopyTo(m.clone()))), label, vec![]));
     }
-    if e.splittable {
-        p.row(&t(if e.hybrid { "menu.show_pe_splitter" } else { "menu.show_splitter" }), "", vec![Ctl::Switch(rc.split_pe, cmd(RM_SPLIT_PE))]);
+    p.lines(lines);
+
+    p.head(&t("settings.copy_how"));
+    p.lines(vec![
+        (Some((!c.link, Act::CopyLink(false))), format!("{} \u{00B7} {}", t("settings.copy_once"), t("settings.copy_once_d")), vec![]),
+        (Some((c.link, Act::CopyLink(true))), tf("settings.copy_link", &[("name", &c.name)]), vec![Ctl::Button(t("settings.rename"), Act::CopyName)]),
+    ]);
+    let (x, w, f, dim) = (p.x0, p.w, p.font(12.0, FW_NORMAL), p.t.dim);
+    p.y += p.s(4.0);
+    p.paragraph(&t("settings.copy_skip"), x, w, f, dim);
+    if c.link && c.to.contains(&None) {
+        p.paragraph(&t("settings.copy_local"), x, w, f, dim);
     }
-    if e.hybrid {
-        p.row(&t("menu.group_pe_cores"), "", vec![Ctl::Switch(rc.group_pe, cmd(RM_GROUP_PE))]);
+    p.y += p.s(8.0);
+    let ready = !c.mods.is_empty() && !c.to.is_empty();
+    let back = c.back.unwrap_or(Page::General);
+    let mut ctls = vec![Ctl::Button(t("settings.cancel"), Act::Page(back))];
+    if ready {
+        ctls.push(Ctl::Button(t("settings.copy_run"), Act::CopyRun));
     }
-    let label = if rc.label.is_empty() { default_label(&e.name) } else { rc.label.clone() };
-    p.row(&t("menu.labels"), &label, vec![Ctl::Button(t("settings.edit"), cmd(RM_EDIT_LABEL)), Ctl::Switch(rc.labels, cmd(RM_LABELS))]);
-    p.row(t("menu.edit_token").trim_end_matches('\u{2026}'), &t("settings.token_d"), vec![Ctl::Button(t("settings.edit"), cmd(RM_EDIT_TOKEN))]);
-    p.row(&t("settings.order"), "", vec![Ctl::Arrows(false, Some(cmd(RM_LEFT)), Some(cmd(RM_RIGHT)))]);
-    p.row(&t("menu.forget"), &t("settings.forget_d"), vec![Ctl::Button(t("menu.forget"), cmd(RM_FORGET))]);
+    p.row("", "", ctls);
 }
 
 fn about_page(p: &mut Pen, md: &Model) {
@@ -785,10 +1022,9 @@ struct Parts<'a> {
     sample: &'a MetricsData,
 }
 
-fn module(p: &mut Pen, md: &Model, kind: Kind, parts: &mut Parts) {
+/// This PC's widgets of `kind` on the strip and their colours.
+fn local_strip_lines(p: &mut Pen, md: &Model, kind: Kind, mi: usize) {
     let cfg = md.cfg;
-    let mi = widgets::MODULES.iter().position(|k| *k == kind).unwrap_or(0);
-    p.title(&kind.title(), Some(Act::Reset(kind)));
     p.head(&t("settings.on_taskbar"));
     let mut lines: Vec<(Option<(bool, Act)>, String, Vec<Ctl>)> = Vec::new();
     for (i, (_, name, title)) in widgets::CATALOG.iter().enumerate().filter(|(_, (k, ..))| *k == kind) {
@@ -819,6 +1055,65 @@ fn module(p: &mut Pen, md: &Model, kind: Kind, parts: &mut Parts) {
     }
     p.lines(lines);
 
+}
+
+/// A remote machine's widgets of `kind` on the strip and their colours.
+fn remote_strip_lines(p: &mut Pen, md: &Model, kind: Kind, key: &str, e: &RemoteEntry) {
+    let cfg = md.cfg;
+    let rc = &cfg.remotes[key];
+    let mi = widgets::MODULES.iter().position(|k| *k == kind).unwrap_or(0);
+    let cmd = |item: usize| Act::Remote(key.to_string(), item);
+    p.head(&t("settings.on_taskbar"));
+    let mut lines: Vec<(Option<(bool, Act)>, String, Vec<Ctl>)> = Vec::new();
+    for (i, (_, name, title)) in widgets::CATALOG.iter().enumerate().filter(|(_, (k, ..))| *k == kind) {
+        let full = format!("{key}/{name}");
+        let on = cfg.widgets.iter().any(|w| *w == full);
+        let mut ctls = vec![];
+        if md.vertical && on && widgets::is_chart(name) {
+            ctls = vec![Ctl::Text(t("menu.stretch_chart")), Ctl::Switch(cfg.stretched.contains(&full), cmd(RM_STRETCH + i))];
+        }
+        lines.push((Some((on, cmd(RM_WIDGET + i))), t(title), ctls));
+    }
+    if kind == Kind::Battery {
+        let now = widgets::BatteryView::parse(&rc.battery_view);
+        lines.push((None, t("menu.battery_view"), vec![drop(widgets::BatteryView::ALL.iter().enumerate().map(|(i, (v, _, title))| opt(t(title), *v == now, cmd(RM_BATTERY_VIEW + i))).collect())]));
+    } else {
+        let current = rc.colors.get(kind.key()).map(String::as_str).unwrap_or("accent");
+        lines.push((None, t("menu.colour"), vec![drop(color_opts(cfg, current, |i| cmd(RM_COLOR + mi * RM_COLOR_STRIDE + i)))]));
+    }
+    if kind == Kind::Cpu && e.splittable {
+        lines.push((None, t(if e.hybrid { "menu.show_pe_splitter" } else { "menu.show_splitter" }), vec![Ctl::Switch(rc.split_pe, cmd(RM_SPLIT_PE))]));
+    }
+    if kind == Kind::Cpu && e.hybrid {
+        lines.push((None, t("menu.group_pe_cores"), vec![Ctl::Switch(rc.group_pe, cmd(RM_GROUP_PE))]));
+    }
+    p.lines(lines);
+}
+
+fn module(p: &mut Pen, md: &Model, kind: Kind, parts: &mut Parts) {
+    let cfg = md.cfg;
+    let mi = widgets::MODULES.iter().position(|k| *k == kind).unwrap_or(0);
+    let target = md.target.as_deref().filter(|k| cfg.remotes.contains_key(*k));
+    let entry = target.and_then(|k| md.remotes.iter().find(|e| e.key.as_deref() == Some(k)));
+    p.title_ex(&kind.title(), vec![Ctl::Button(t("settings.apply_others"), Act::CopyOpen), Ctl::Button(t("settings.reset"), Act::Reset(kind))]);
+    if let (Some(key), Some(e)) = (target, entry) {
+        let rc = &cfg.remotes[key];
+        let (x, w, f, dim) = (p.x0, p.w, p.font(13.0, FW_NORMAL), p.t.dim);
+        p.paragraph(&format!("{} \u{00B7} {} {}", e.name, e.os, e.arch).trim().to_string(), x, w, f, dim);
+        if !rc.preset.is_empty() {
+            let mates: Vec<String> = cfg.preset_mates(key).iter().map(|m| md.remotes.iter().find(|e| e.key.as_deref() == Some(m.as_str())).map(|e| e.name.clone()).unwrap_or(m.clone())).collect();
+            let desc = if mates.is_empty() { t("settings.preset_alone") } else { tf("settings.preset_mates", &[("list", &mates.join(", "))]) };
+            p.row(&tf("settings.preset_banner", &[("name", &rc.preset)]), &desc, vec![Ctl::Button(t("settings.unlink"), Act::Preset(key.to_string(), String::new()))]);
+        }
+        if !feeds(&e.has, kind) {
+            p.row(&tf("settings.not_sent", &[("name", &e.name)]), "", vec![]);
+            return;
+        }
+        remote_strip_lines(p, md, kind, key, e);
+    } else {
+        local_strip_lines(p, md, kind, mi);
+    }
+
     for g in GROUPS.iter().filter(|g| g.kind == kind) {
         graph_cards(p, g, parts);
     }
@@ -838,6 +1133,10 @@ fn module(p: &mut Pen, md: &Model, kind: Kind, parts: &mut Parts) {
         (None, t("settings.grid"), vec![Ctl::Check(l.grid, Act::Grid(kind))]),
     ]);
 
+    let order_list = match target.and_then(|k| cfg.remotes.get(k)) {
+        Some(rc) => &rc.popup_order,
+        None => &cfg.popup_order,
+    };
     if !parts.items.is_empty() {
         p.head(&t("settings.rows"));
         let f = p.font(12.0, FW_NORMAL);
@@ -851,13 +1150,13 @@ fn module(p: &mut Pen, md: &Model, kind: Kind, parts: &mut Parts) {
                 continue;
             }
             let keys: Vec<&str> = list.iter().map(|i| i.key).collect();
-            let place = arrange(&keys, &cfg.popup_order);
+            let place = arrange(&keys, order_list);
             let n = place.len();
             let shown: Vec<String> = place.iter().map(|i| keys[*i].to_string()).collect();
             let swapped = |a: usize, b: usize| {
                 let mut v = shown.clone();
                 v.swap(a, b);
-                Act::Order(merge_order(&cfg.popup_order, &v))
+                Act::Order(merge_order(order_list, &v))
             };
             let mut lines = Vec::new();
             for (at, i) in place.iter().enumerate() {
@@ -955,6 +1254,9 @@ pub struct SettingsWindow {
     pub visible: bool,
     pub page: Page,
     machine: Option<String>,
+    /// the machine the module pages set up: None = this PC
+    pub target: Option<String>,
+    copy: CopyState,
     canvas: Canvas,
     body: Canvas,
     popup: Canvas,
@@ -994,6 +1296,8 @@ impl SettingsWindow {
             visible: false,
             page: Page::General,
             machine: None,
+            target: None,
+            copy: CopyState::default(),
             canvas: Canvas::new(),
             body: Canvas::new(),
             popup: Canvas::new(),
@@ -1122,6 +1426,19 @@ impl SettingsWindow {
         }
     }
 
+    /// Set up another machine on the module pages (None = this PC).
+    pub fn set_target(&mut self, target: Option<String>) {
+        if self.target != target {
+            self.target = target;
+            self.items.clear();
+            self.open.clear();
+            if self.page == Page::Copy {
+                self.page = self.copy.back.unwrap_or(Page::General);
+            }
+        }
+        self.stale = true;
+    }
+
     /// The window changed size: draw again with what is already built.
     pub fn resized(&mut self) {
         if self.visible {
@@ -1163,18 +1480,29 @@ impl SettingsWindow {
         };
         let slim = w < s(720.0);
         let nav_w = s(if slim { NAV_SLIM_DIP } else { NAV_DIP });
-        let side_w = if kind.is_some() && w >= nav_w + s(PREVIEW_DIP) + s(400.0) { s(PREVIEW_DIP) } else { 0 };
+        let sided = kind.is_some() || (self.page == Page::Remotes && md.remotes.iter().any(|e| e.key.is_some()));
+        let side_w = if sided && w >= nav_w + s(PREVIEW_DIP) + s(400.0) { s(PREVIEW_DIP) } else { 0 };
         let mut spots = Vec::new();
         self.canvas.resize(w, h);
         self.canvas.fill_rect(0, 0, w, h, sh.window);
 
         // the example first: it tells which items the popup has
-        let prefs = md.cfg.popup_prefs();
+        // of the machine the module pages set up
+        let target = md.target.as_deref().filter(|k| md.cfg.remotes.contains_key(*k));
+        let prefs = md.cfg.popup_prefs_for(target);
         if let Some(k) = kind {
             if self.stale || self.items.is_empty() {
-                let data = if preview::has_data(md.m, k) { md.m } else { &self.sample };
-                let flipped: HashSet<String> = md.cfg.popup_rows.iter().cloned().collect();
-                let (ph, items, more) = self.stage.popup(&mut self.popup, th, k, data, s(360.0), &prefs, &flipped, &md.cfg.popup_order, &self.open);
+                let (own, theme_t) = match target {
+                    None => (md.m, th.clone()),
+                    Some(key) => (md.target_data.unwrap_or(&self.sample), remote_theme(md.cfg, th, key)),
+                };
+                let data = if preview::has_data(own, k) { own } else { &self.sample };
+                let (rows, order) = match target.and_then(|k| md.cfg.remotes.get(k)) {
+                    None => (&md.cfg.popup_rows, &md.cfg.popup_order),
+                    Some(rc) => (&rc.popup_rows, &rc.popup_order),
+                };
+                let flipped: HashSet<String> = rows.iter().cloned().collect();
+                let (ph, items, more) = self.stage.popup(&mut self.popup, &theme_t, k, data, s(360.0), &prefs, &flipped, order, &self.open);
                 self.side_h = ph + s(64.0);
                 self.items = items;
                 self.more = more;
@@ -1188,7 +1516,7 @@ impl SettingsWindow {
         self.page_rect = page;
         self.scroll = self.scroll.clamp(0, (self.page_h - h).max(0));
         let margin = s(if slim { 16.0 } else { 24.0 });
-        let look_key = format!("{} {} {:?} {:?}", th.light, th.scale, kind.map(|k| prefs.look(k)), kind.map(|k| popup::graphs::own_colors(th, k)));
+        let look_key = format!("{} {} {:?} {:?} {:?}", th.light, th.scale, kind.map(|k| prefs.look(k)), kind.map(|k| popup::graphs::own_colors(th, k)), target);
         if self.pictures.look != look_key {
             self.pictures = Pictures { look: look_key, made: HashMap::new() };
         }
@@ -1220,6 +1548,7 @@ impl SettingsWindow {
                 Page::Remotes => remotes(&mut p, md, self.machine.as_deref()),
                 Page::About => about_page(&mut p, md),
                 Page::Module(k) => module(&mut p, md, k, &mut Parts { prefs: &prefs, items: &self.items, pictures: &mut self.pictures, stage: &mut self.stage, sample: &self.sample }),
+                Page::Copy => copy_page(&mut p, md, &self.copy),
             }
             let used = p.y + s(24.0);
             let found = std::mem::take(&mut p.spots);
@@ -1242,8 +1571,18 @@ impl SettingsWindow {
             self.canvas.fill_round_rect(page.0 + page.2 - bw - s(3.0), at, bw, len, bw as f32 / 2.0, th.text.alpha(0.42));
         }
 
-        // the example
-        if side_w > 0 {
+        // the strip of the machine unfolded on the Remote page
+        if side_w > 0 && kind.is_none() {
+            let x = w - side_w;
+            self.side_rect = (x, 0, side_w, h);
+            self.side_scroll = self.side_scroll.clamp(0, (self.side_h - h).max(0));
+            self.canvas.fill_rect(x, 0, side_w, h, sh.side);
+            self.canvas.fill_rect(x, 0, 1, h, sh.line);
+            let key = self.machine.clone().filter(|k| md.cfg.remotes.contains_key(k)).or_else(|| md.remotes.iter().find_map(|e| e.key.clone()));
+            let mut p = Pen { c: &mut self.canvas, t: th, sh: &sh, zone: Zone::Preview, x0: x + s(20.0), w: side_w - s(40.0), y: s(4.0) - self.side_scroll, mouse: None, focus: None, spots: Vec::new(), row: "side".into(), n: 0 };
+            remote_side(&mut p, md, key.as_deref());
+            self.side_h = p.y + self.side_scroll + s(24.0);
+        } else if side_w > 0 {
             let x = w - side_w;
             self.side_rect = (x, 0, side_w, h);
             self.side_scroll = self.side_scroll.clamp(0, (self.side_h - h).max(0));
@@ -1266,7 +1605,7 @@ impl SettingsWindow {
         // navigation
         let mut p = Pen { c: &mut self.canvas, t: th, sh: &sh, zone: Zone::Nav, x0: s(8.0), w: nav_w - s(16.0), y: s(8.0), mouse: self.mouse, focus, spots: Vec::new(), row: "nav".into(), n: 0 };
         // everything fits: the rows get lower on a low window
-        let rh = ((h - s(16.0) - s(44.0)) / 12 - s(4.0)).clamp(s(24.0), s(36.0));
+        let rh = ((h - s(16.0) - s(44.0) - s(if slim { 44.0 } else { 86.0 })) / 12 - s(4.0)).clamp(s(24.0), s(36.0));
         nav(&mut p, md, self.page, slim, rh);
         let mut all = std::mem::take(&mut p.spots);
         all.extend(spots);
@@ -1424,13 +1763,53 @@ impl SettingsWindow {
 }
 
 fn nav(p: &mut Pen, md: &Model, now: Page, slim: bool, rh: i32) {
+    // the machine the module pages set up
+    let target = md.target.as_deref().filter(|k| md.cfg.remotes.contains_key(*k));
+    let entry = target.and_then(|k| md.remotes.iter().find(|e| e.key.as_deref() == Some(k)));
+    let tname = entry.map(|e| e.name.clone()).unwrap_or_else(|| t("settings.this_pc"));
+    let dot = |online: bool| if online { Color::rgb(0x2E, 0xB8, 0x4F) } else { Color::rgb(0x9A, 0xA0, 0xA6) };
+    let mut opts = vec![Opt { label: t("settings.this_pc"), on: target.is_none(), color: Some(dot(true)), act: Act::Target(None) }];
+    for e in &md.remotes {
+        let Some(k) = e.key.clone() else { continue };
+        let preset = md.cfg.remotes.get(&k).map(|r| r.preset.clone()).unwrap_or_default();
+        let label = if preset.is_empty() { e.name.clone() } else { format!("{}  \u{00B7}  {preset}", e.name) };
+        opts.push(Opt { label, on: target == Some(k.as_str()), color: Some(dot(e.online)), act: Act::Target(Some(k)) });
+    }
+    {
+        let (x, y) = (p.x0, p.y);
+        let h = p.s(if slim { 36.0 } else { 52.0 });
+        p.begin("machine");
+        p.box_(x, y, p.w, h);
+        let online = entry.map_or(true, |e| e.online);
+        let r = p.s(5.0) as f32;
+        if slim {
+            p.c.fill_circle((x + p.w / 2) as f32, (y + h / 2) as f32, r, dot(online));
+        } else {
+            p.c.fill_circle((x + p.s(16.0)) as f32, (y + h / 2) as f32, r, dot(online));
+            let (f, fd) = (p.font(14.0, FW_SEMIBOLD), p.font(12.0, FW_NORMAL));
+            let desc = match entry {
+                Some(e) => format!("{} {}", e.os, e.arch).trim().to_string(),
+                None => "Windows".to_string(),
+            };
+            let (nh, dh) = (p.c.measure_text("Ag", f).1, p.c.measure_text("Ag", fd).1);
+            let ty = y + (h - nh - dh) / 2;
+            let tx = x + p.s(30.0);
+            let tw = p.w - p.s(30.0) - p.s(28.0);
+            p.c.draw_text_clipped(&tname, tx, ty, tw, f, p.t.text);
+            p.c.draw_text_clipped(&desc, tx, ty + nh, tw, fd, p.t.dim);
+            p.arrow(x + p.w - p.s(16.0), y + h / 2, 2, p.t.dim);
+        }
+        p.spot(x, y, p.w, h, Act::Menu(opts));
+        p.y += h + p.s(6.0);
+    }
     let mut list: Vec<(Option<String>, Page, Icon, String)> = vec![
-        (None, Page::General, Icon::Home, t("settings.general")),
+        (Some(t("settings.all_machines")), Page::General, Icon::Home, t("settings.general")),
         (None, Page::Look, Icon::Look, t("settings.appearance")),
         (None, Page::Strip, Icon::Strip, t("settings.strip")),
     ];
     for (i, k) in widgets::MODULES.iter().enumerate() {
-        list.push(((i == 0).then(|| t("settings.windows")), Page::Module(*k), Icon::of(*k), k.title()));
+        let head = if entry.is_some() { tf("settings.for_machine", &[("name", &tname)]) } else { t("settings.this_pc") };
+        list.push(((i == 0).then(|| head.clone()), Page::Module(*k), Icon::of(*k), k.title()));
     }
     list.push((Some(t("settings.other")), Page::Remotes, Icon::Remote, t("menu.remote")));
     list.push((None, Page::About, Icon::Info, t("menu.about")));
@@ -1447,8 +1826,9 @@ fn nav(p: &mut Pen, md: &Model, now: Page, slim: bool, rh: i32) {
             }
         }
         // modules this machine lacks stay reachable, greyed: remote machines may have them
-        let there = match page {
-            Page::Module(k) => widgets::MODULES.iter().position(|m| *m == k).map_or(true, |i| md.available[i]),
+        let there = match (page, entry) {
+            (Page::Module(k), Some(e)) => feeds(&e.has, k),
+            (Page::Module(k), None) => widgets::MODULES.iter().position(|m| *m == k).map_or(true, |i| md.available[i]),
             _ => true,
         };
         let (x, y) = (p.x0, p.y);
@@ -1508,6 +1888,11 @@ pub fn paint(app: &mut App) {
                 _ => true,
             };
         }
+        // a machine forgotten meanwhile: back to this PC
+        if app.settings.target.as_ref().map_or(false, |k| !app.cfg.remotes.contains_key(k)) {
+            app.settings.set_target(None);
+        }
+        let target = app.settings.target.clone();
         let md = Model {
             cfg: &app.cfg,
             m: &app.metrics,
@@ -1517,11 +1902,14 @@ pub fn paint(app: &mut App) {
             available,
             autostart: app.settings.page == Page::General && util::autostart_enabled(),
             update: app.update_available.clone(),
-            remotes: if app.settings.page == Page::Remotes { app.remote_entries() } else { Vec::new() },
+            remotes: app.remote_entries(),
             displays: app.settings.displays.clone(),
             vertical: app.taskbar.as_ref().map_or(false, |t| t.vertical()),
             strip_light: app.strip_light(),
             strip: Some(&app.canvas),
+            parts: app.layout.iter().map(|(i, _, a, b, ..)| (app.widgets.get(*i).and_then(|w| w.source().map(str::to_string)), *a, *b)).collect(),
+            target: target.clone(),
+            target_data: target.as_ref().and_then(|k| app.remotes.agents.get(k)).map(|a| &a.data),
         };
         let (w, h) = app.settings.client();
         app.settings.render(&md, w, h);
@@ -1546,7 +1934,8 @@ pub fn run(hwnd: HWND, act: Act, rect: (i32, i32, i32, i32)) {
             return;
         }
         Act::Machine(key) => {
-            with_app(|app| app.settings.machine = Some(key));
+            // a second click folds the machine again
+            with_app(|app| app.settings.machine = if app.settings.machine.as_deref() == Some(key.as_str()) { None } else { Some(key) });
         }
         Act::More(key) => {
             with_app(|app| {
@@ -1573,9 +1962,48 @@ pub fn run(hwnd: HWND, act: Act, rect: (i32, i32, i32, i32)) {
                 app.tick();
             });
         }
+        Act::Target(t) => with_app(|app| app.settings.set_target(t)).unwrap_or(()),
+        Act::Setup(key) => {
+            with_app(|app| {
+                app.settings.set_target(Some(key));
+                let first = widgets::MODULES.iter().copied().find(|k| app.settings_feeds(*k)).unwrap_or(Kind::Cpu);
+                app.settings.go(Page::Module(first));
+                app.tick();
+            });
+        }
+        Act::CopyOpen => with_app(|app| app.copy_open()).unwrap_or(()),
+        Act::CopyMod(k) => with_app(|app| flip(&mut app.settings.copy.mods, k)).unwrap_or(()),
+        Act::CopyTo(m) => with_app(|app| flip(&mut app.settings.copy.to, m)).unwrap_or(()),
+        Act::CopyLink(on) => with_app(|app| app.settings.copy.link = on).unwrap_or(()),
+        Act::CopyName => {
+            if let Some((name, place)) = with_app(|app| (app.settings.copy.name.clone(), dialog_place(app))) {
+                if let Some(n) = input::prompt(&t("settings.preset_name"), &t("settings.preset_name"), &name, 40, place, &t("dialog.ok"), &t("dialog.cancel")) {
+                    let n = n.trim().to_string();
+                    if !n.is_empty() {
+                        with_app(|app| app.settings.copy.name = n);
+                    }
+                }
+            }
+        }
+        Act::CopyRun => with_app(|app| app.copy_run()).unwrap_or(()),
+        Act::Preset(key, name) => with_app(|app| app.join_preset(&key, &name)).unwrap_or(()),
+        Act::PresetNew(key) => {
+            if let Some((name, place)) = with_app(|app| (app.next_preset_name(), dialog_place(app))) {
+                if let Some(n) = input::prompt(&t("settings.preset_name"), &t("settings.preset_name"), &name, 40, place, &t("dialog.ok"), &t("dialog.cancel")) {
+                    let n = n.trim().to_string();
+                    if !n.is_empty() {
+                        with_app(|app| app.join_preset(&key, &n));
+                    }
+                }
+            }
+        }
         other => {
             with_app(|app| {
-                change(&mut app.cfg, other);
+                let target = app.settings.target.clone().filter(|k| app.cfg.remotes.contains_key(k));
+                change(&mut app.cfg, other, target.as_deref());
+                if let Some(k) = &target {
+                    app.sync_preset(k);
+                }
                 app.cfg.save();
                 app.apply_prefs();
                 app.popup.relayout();
@@ -1590,61 +2018,80 @@ pub fn run(hwnd: HWND, act: Act, rect: (i32, i32, i32, i32)) {
     });
 }
 
-/// The changes that are only a new value in the configuration.
-fn change(cfg: &mut Config, act: Act) {
-    let clean = |cfg: &mut Config, kind: Kind| {
-        // a look back at the defaults needs no entry
-        if cfg.popup_look.get(kind.key()) == Some(&Default::default()) {
-            cfg.popup_look.remove(kind.key());
+/// The changes that are only a new value in the configuration, of the popups of `target`
+/// (None = this PC; a remote machine gets its own copy of this PC's settings first).
+fn change(cfg: &mut Config, act: Act, target: Option<&str>) {
+    let top = cfg.top_processes;
+    let legacy_bar = cfg.mem_breakdown_bar;
+    if let Some(k) = target {
+        cfg.own_popup_prefs(k);
+    }
+    let (charts, look, hidden, rows, order) = match target {
+        None => (&mut cfg.charts, &mut cfg.popup_look, &mut cfg.popup_hidden, &mut cfg.popup_rows, &mut cfg.popup_order),
+        Some(k) => {
+            let Some(rc) = cfg.remotes.get_mut(k) else { return };
+            let (Some(c), Some(l), Some(h)) = (rc.charts.as_mut(), rc.popup_look.as_mut(), rc.popup_hidden.as_mut()) else { return };
+            (c, l, h, &mut rc.popup_rows, &mut rc.popup_order)
         }
     };
+    let clean = |look: &mut BTreeMap<String, PopupLook>, kind: Kind| {
+        // a look back at the defaults needs no entry
+        if look.get(kind.key()) == Some(&Default::default()) {
+            look.remove(kind.key());
+        }
+    };
+    let mut mem_bar = None;
     match act {
         Act::Chart(group, id) => {
             if group == "mem" {
-                cfg.mem_breakdown_bar = id == "bar";
+                mem_bar = Some(id == "bar");
             }
             let default = GROUPS.iter().any(|g| g.key == group && g.kinds[0].0 == id);
-            if default {
-                cfg.charts.remove(group);
+            // the old switch of the memory breakdown would bring the bar back on a remote machine
+            if default && !(target.is_some() && group == "mem" && legacy_bar) {
+                charts.remove(group);
             } else {
-                cfg.charts.insert(group.into(), id.into());
+                charts.insert(group.into(), id.into());
             }
         }
         Act::Palette(k, n) => {
-            cfg.popup_look.entry(k.key().into()).or_default().palette = n;
-            clean(cfg, k);
+            look.entry(k.key().into()).or_default().palette = n;
+            clean(look, k);
         }
         Act::Fill(k, f) => {
-            cfg.popup_look.entry(k.key().into()).or_default().fill = f.into();
-            clean(cfg, k);
+            look.entry(k.key().into()).or_default().fill = f.into();
+            clean(look, k);
         }
         Act::Grid(k) => {
-            let l = cfg.popup_look.entry(k.key().into()).or_default();
+            let l = look.entry(k.key().into()).or_default();
             l.grid = !l.grid;
-            clean(cfg, k);
+            clean(look, k);
         }
         Act::Rows(k, n) => {
-            let n = (n != cfg.top_processes).then_some(n);
-            cfg.popup_look.entry(k.key().into()).or_default().processes = n;
-            clean(cfg, k);
+            let n = (n != top).then_some(n);
+            look.entry(k.key().into()).or_default().processes = n;
+            clean(look, k);
         }
-        Act::Hide(key) => toggle(&mut cfg.popup_hidden, key),
-        Act::Fold(key) => toggle(&mut cfg.popup_rows, key),
-        Act::Order(list) => cfg.popup_order = list,
+        Act::Hide(key) => toggle(hidden, key),
+        Act::Fold(key) => toggle(rows, key),
+        Act::Order(list) => *order = list,
         Act::Reset(k) => {
             for g in GROUPS.iter().filter(|g| g.kind == k) {
-                cfg.charts.remove(g.key);
+                charts.remove(g.key);
             }
             if k == Kind::Mem {
-                cfg.mem_breakdown_bar = false;
+                mem_bar = Some(false);
             }
-            cfg.popup_look.remove(k.key());
+            look.remove(k.key());
             let prefix = format!("{}.", k.key());
-            for list in [&mut cfg.popup_hidden, &mut cfg.popup_rows, &mut cfg.popup_order] {
+            for list in [hidden, rows, order] {
                 list.retain(|s| !s.starts_with(&prefix));
             }
         }
         _ => {}
+    }
+    if let (None, Some(on)) = (target, mem_bar) {
+        cfg.mem_breakdown_bar = on;
     }
 }
 
@@ -1818,6 +2265,9 @@ mod tests {
             vertical: false,
             strip_light: light,
             strip: Some(&strip),
+            parts: vec![(None, 0, 200), (Some("rpi5".into()), 200, 300)],
+            target: win.target.clone(),
+            target_data: None,
         };
         win.stale = true;
         win.render(&md, (w * scale) as i32, (h * scale) as i32);
@@ -1880,7 +2330,8 @@ mod tests {
         let sw = win.spots.iter().find(|s| s.act == Act::Remote("rpi5".into(), RM_CONNECT)).unwrap().clone();
         let (x, y, w, h) = win.place(&sw);
         assert_eq!(win.at(x + w / 2, y + h / 2).unwrap().act, sw.act);
-        assert_eq!(win.at(x - 100, y + h / 2).unwrap().act, Act::Machine("rpi5".into()));
+        // left of the preset dropdown: the row itself, which unfolds the machine
+        assert_eq!(win.at(x - 400, y + h / 2).unwrap().act, Act::Machine("rpi5".into()));
         win.scroll = 40;
         assert_eq!(win.at(x + w / 2, y + h / 2 - 40).unwrap().act, sw.act);
     }
@@ -1900,14 +2351,14 @@ mod tests {
             Act::Fold("cpu.load".into()),
             Act::Order(vec!["cpu.uptime".into(), "cpu.load".into()]),
         ] {
-            change(&mut cfg, a);
+            change(&mut cfg, a, None);
         }
         let p = cfg.popup_prefs();
         assert_eq!((p.chart("load"), p.chart("cores"), p.rows(Kind::Cpu)), ("ring", "off", 3));
         assert!(p.hidden.contains("cpu.uptime"));
         assert_eq!(p.look(Kind::Cpu).palette, 2);
-        change(&mut cfg, Act::Hide("mem.free".into()));
-        change(&mut cfg, Act::Reset(Kind::Cpu));
+        change(&mut cfg, Act::Hide("mem.free".into()), None);
+        change(&mut cfg, Act::Reset(Kind::Cpu), None);
         assert_eq!(cfg.popup_hidden, ["mem.free"], "other modules keep theirs");
         cfg.popup_hidden.clear();
         assert_eq!(toml::to_string(&cfg).unwrap(), before);
@@ -1932,5 +2383,153 @@ mod tests {
                 win.canvas.save_bmp(&dir.join(format!("set_{i}_{}.bmp", if light { "light" } else { "dark" })), WHITE).unwrap();
             }
         }
+    }
+
+    /// The pages of remote machines: one unfolded in a preset, its CPU page, the copy page.
+    #[test]
+    #[ignore]
+    fn remote_settings_previews() {
+        let dir = std::path::Path::new("target/previews");
+        let _ = std::fs::create_dir_all(dir);
+        i18n::set_language(&std::env::var("PREVIEW_LANG").unwrap_or("ru".into()));
+        let mut cfg = config();
+        cfg.remotes.insert("node2".into(), config::RemoteCfg { name: "node2".into(), enabled: true, ..Default::default() });
+        for k in ["rpi5", "node2"] {
+            cfg.remotes.get_mut(k).unwrap().preset = "Servers".into();
+        }
+        cfg.widgets.push("rpi5/mem".into());
+        let sample = preview::sample();
+        let shots: [(&str, Page, Option<&str>); 3] = [("remotes", Page::Remotes, None), ("target_cpu", Page::Module(Kind::Cpu), Some("rpi5")), ("copy", Page::Copy, Some("rpi5"))];
+        for (name, page, target) in shots {
+            let mut win = SettingsWindow::new(HINSTANCE::default());
+            win.machine = Some("rpi5".into());
+            win.target = target.map(Into::into);
+            if page == Page::Copy {
+                win.copy = CopyState { mods: vec![Kind::Cpu, Kind::Mem], to: vec![Some("node2".into())], link: true, name: "Servers".into(), back: Some(Page::Module(Kind::Cpu)) };
+            }
+            win.go(page);
+            draw(&mut win, &cfg, &sample, true, 1.0, 1240.0, 860.0);
+            let h = win.page_h.max(win.side_h) as f32;
+            draw(&mut win, &cfg, &sample, true, 1.0, 1240.0, h.max(860.0));
+            win.canvas.save_bmp(&dir.join(format!("remote_{name}.bmp")), WHITE).unwrap();
+        }
+    }
+}
+
+/// Tick or untick `x` in a list.
+fn flip<T: PartialEq>(list: &mut Vec<T>, x: T) {
+    match list.iter().position(|v| *v == x) {
+        Some(i) => {
+            list.remove(i);
+        }
+        None => list.push(x),
+    }
+}
+
+/// The module ids of a machine's agent, or all of them for this PC.
+fn machine_feeds(app: &App, machine: Option<&str>, kind: Kind) -> bool {
+    match machine {
+        None => widgets::MODULES.iter().position(|k| *k == kind).map_or(true, |i| match kind {
+            Kind::Gpu => app.metrics.gpu_available,
+            Kind::Npu => app.metrics.npu_available,
+            Kind::Battery => app.metrics.battery_available,
+            _ => i < widgets::MODULE_COUNT,
+        }),
+        Some(k) => app.remote_entries().iter().find(|e| e.key.as_deref() == Some(k)).map_or(true, |e| feeds(&e.has, kind)),
+    }
+}
+
+impl App {
+    /// Whether the machine the module pages set up can show `kind`.
+    fn settings_feeds(&self, kind: Kind) -> bool {
+        machine_feeds(self, self.settings.target.as_deref(), kind)
+    }
+
+    /// A preset name not in use yet.
+    fn next_preset_name(&self) -> String {
+        let used = self.cfg.presets();
+        (1..).map(|n| tf("settings.preset_default", &[("n", &n.to_string())])).find(|n| !used.contains(n)).unwrap_or_default()
+    }
+
+    /// Open the copy page for the target machine: its module on screen ticked, the machines of
+    /// its preset as the destination.
+    fn copy_open(&mut self) {
+        let from = self.settings.target.clone();
+        let mods = match self.settings.page {
+            Page::Module(k) => vec![k],
+            _ => vec![Kind::Cpu, Kind::Mem],
+        };
+        let preset = from.as_ref().and_then(|k| self.cfg.remotes.get(k)).map(|r| r.preset.clone()).unwrap_or_default();
+        let to = from.as_deref().map(|k| self.cfg.preset_mates(k).into_iter().map(Some).collect()).unwrap_or_default();
+        let name = if preset.is_empty() { self.next_preset_name() } else { preset.clone() };
+        self.settings.copy = CopyState { mods, to, link: !preset.is_empty(), name, back: Some(self.settings.page) };
+        self.settings.go(Page::Copy);
+    }
+
+    /// Copy the ticked modules of the target to the ticked machines; link the remote ones by a
+    /// preset when asked.
+    fn copy_run(&mut self) {
+        let from = self.settings.target.clone();
+        let c = self.settings.copy.clone();
+        for kind in &c.mods {
+            let Some(m) = self.cfg.module_settings(from.as_deref(), *kind) else { continue };
+            for to in &c.to {
+                if *to == from {
+                    continue;
+                }
+                let f = machine_feeds(self, to.as_deref(), *kind);
+                self.cfg.set_module_settings(to.as_deref(), &m, f);
+            }
+        }
+        if c.link && !c.name.is_empty() {
+            let members: Vec<String> = c.to.iter().chain(std::iter::once(&from)).flatten().cloned().collect();
+            for k in members {
+                if let Some(rc) = self.cfg.remotes.get_mut(&k) {
+                    rc.preset = c.name.clone();
+                }
+            }
+        }
+        // the whole preset now matches the machine it was made from (from this PC: the first
+        // remote machine, which has just got this PC's settings)
+        let model = if c.link { from.clone().or_else(|| c.to.iter().flatten().next().cloned()) } else { None };
+        if let Some(k) = model {
+            self.sync_preset(&k);
+        }
+        for to in c.to.iter().flatten() {
+            if let Some(on) = self.cfg.remotes.get(to).map(|r| r.group_pe) {
+                self.remotes.set_group_pe(to, on);
+            }
+        }
+        self.settings_commit();
+        self.settings.go(c.back.unwrap_or(Page::General));
+    }
+
+    /// A remote machine follows the preset `name` ("" = settings of its own): it takes the
+    /// settings the machines of the preset have.
+    fn join_preset(&mut self, key: &str, name: &str) {
+        let Some(old) = self.cfg.remotes.get(key).map(|r| r.preset.clone()) else { return };
+        if old == name {
+            return;
+        }
+        let model = self.cfg.remotes.iter().find(|(k, r)| k.as_str() != key && !name.is_empty() && r.preset == name).map(|(k, _)| k.clone());
+        if let Some(rc) = self.cfg.remotes.get_mut(key) {
+            rc.preset = name.to_string();
+        }
+        if let Some(m) = model {
+            self.sync_preset(&m);
+        }
+        self.settings_commit();
+    }
+
+    /// After the settings window changed the configuration: save it and show the result.
+    fn settings_commit(&mut self) {
+        let keys = remote_keys(&self.cfg);
+        widgets::normalize(&mut self.cfg.widgets, &keys);
+        self.cfg.save();
+        self.widgets = widgets::build(&self.cfg.widgets);
+        self.apply_prefs();
+        self.popup.relayout();
+        self.render_popup(false);
+        self.tick();
     }
 }
