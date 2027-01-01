@@ -3,15 +3,16 @@
 
 use std::collections::HashMap;
 
-use windows::core::PWSTR;
+use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, BOOL, HWND};
 use windows::Win32::Graphics::Gdi::{
     DeleteObject, GetDC, GetDIBits, ReleaseDC, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
 };
 use windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{IsWow64Process, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE};
 use windows::Win32::UI::Shell::{SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_SMALLICON};
-use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, ICONINFO};
+use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, LoadImageW, HICON, ICONINFO, IMAGE_ICON, LR_DEFAULTCOLOR};
 
 use crate::util::pcwstr;
 
@@ -117,8 +118,20 @@ fn load_icon(path: &str, large: bool) -> Option<Image> {
     }
 }
 
+/// This executable's icon at `size` px, from the resource build.rs embeds (under winresource's default id).
+pub fn own_icon(size: i32) -> Option<Image> {
+    unsafe {
+        let module = GetModuleHandleW(None).ok()?;
+        let h = LoadImageW(module, PCWSTR(32512 as *const u16), IMAGE_ICON, size, size, LR_DEFAULTCOLOR).ok()?;
+        let hicon = HICON(h.0);
+        let img = icon_to_image(hicon);
+        let _ = DestroyIcon(hicon);
+        img
+    }
+}
+
 /// Pixels of an HICON: the colour bitmap's alpha when it has one, else the 1-bit mask.
-unsafe fn icon_to_image(hicon: windows::Win32::UI::WindowsAndMessaging::HICON) -> Option<Image> {
+unsafe fn icon_to_image(hicon: HICON) -> Option<Image> {
     let mut ii = ICONINFO::default();
     GetIconInfo(hicon, &mut ii).ok()?;
     let hdc = GetDC(HWND::default());

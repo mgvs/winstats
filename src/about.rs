@@ -101,24 +101,12 @@ impl About {
         self.canvas.draw_text("\u{2715}", cx, cy, cf, t.dim);
         self.links.push((RECT { left: cx - t.s(8.0), top: cy - t.s(8.0), right: cx + cw + t.s(8.0), bottom: cy + ch + t.s(8.0) }, ""));
 
-        // logo: rounded square in the brand blue (an accent can be white) with white core bars
+        // logo: the executable's own icon
         let logo = t.s(64.0);
         let lx = (w - logo) / 2;
         let ly = t.s(26.0);
-        self.canvas.fill_round_rect(lx, ly, logo, logo, t.s(14.0) as f32, crate::widgets::BLUE);
-        // centred group of bars with chart-like, uneven levels
-        let bars = [0.45f32, 0.8, 0.35, 0.95, 0.6, 0.25, 0.7];
-        let pad = t.s(12.0);
-        let gap = t.s(2.0);
-        let n = bars.len() as i32;
-        let bw = (logo - pad * 2 - gap * (n - 1)) / n;
-        let total = bw * n + gap * (n - 1);
-        let x0 = lx + (logo - total) / 2;
-        let max_h = (logo - pad * 2) as f32;
-        for (i, v) in bars.iter().enumerate() {
-            let bx = x0 + i as i32 * (bw + gap);
-            self.canvas.fill_rect(bx, ly + pad, bw, max_h as i32, Color::rgba(255, 255, 255, 70));
-            self.canvas.fill_bar(bx, ly + logo - pad, bw, v * max_h, Color::rgb(255, 255, 255));
+        if let Some(i) = crate::procicon::own_icon(logo) {
+            self.canvas.draw_image(&i.px, i.w, i.h, lx, ly, logo, logo);
         }
 
         let mut y = ly + logo + t.s(16.0);
